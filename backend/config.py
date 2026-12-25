@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     llm_max_concurrency: int = 4
     llm_json_mode: bool = True
     llm_temperature: float = 0.1
+    # Character budget for the Repository Inspector prompt (system + user).
+    # ~28,000 chars is roughly 7k tokens: safe for 8,192-context models while
+    # leaving room for the structured JSON reply. Raise via
+    # INSPECTOR_MAX_PROMPT_CHARS when serving a larger-context model.
+    inspector_max_prompt_chars: int = 28000
 
     # --- Web search (optional stage) --------------------------------------
     tavily_api_key: str = ""

@@ -580,6 +580,67 @@ Rules for opportunities:
 - No markdown fences, no commentary, JSON only."""
 
 
+# Prompt-size budgets. The inspector targets 8,192-context endpoints by
+# default, so each variable repo-context block has a concise cap and the whole
+# prompt is additionally clamped to ``max_chars`` (configured through
+# ``Settings.inspector_max_prompt_chars``).
+INSPECTOR_MAX_PROMPT_CHARS = 28000
+INSPECTOR_PROMPT_README_CHARS = 1400
+INSPECTOR_PROMPT_CONTRIBUTING_CHARS = 900
+INSPECTOR_PROMPT_MANIFEST_CHARS = 900
+INSPECTOR_PROMPT_WORKFLOW_CHARS = 700
+INSPECTOR_PROMPT_MAX_WORKFLOWS = 2
+INSPECTOR_PROMPT_MAX_MANIFESTS = 2
+INSPECTOR_PROMPT_TREE_ENTRIES = 110
+INSPECTOR_PROMPT_TREE_CHARS = 2800
+INSPECTOR_PROMPT_TOP_LEVEL_ENTRIES = 30
+INSPECTOR_PROMPT_TOP_LEVEL_CHARS = 500
+INSPECTOR_PROMPT_ISSUE_BODY_CHARS = 280
+INSPECTOR_PROMPT_ISSUE_TITLE_CHARS = 180
+INSPECTOR_PROMPT_ISSUE_LABEL_CHARS = 100
+INSPECTOR_PROMPT_ISSUE_ASSIGNEE_CHARS = 80
+INSPECTOR_PROMPT_MAX_FALLBACK_OPPS = 4
+
+_INSPECTOR_TRUNCATED = "\n…[truncated]"
+
+
+def _hard_clip(text: str, limit: int) -> str:
+    """Clip ``text`` to at most ``limit`` characters including the marker."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= len(_INSPECTOR_TRUNCATED):
+        return text[:limit]
+    return text[: limit - len(_INSPECTOR_TRUNCATED)].rstrip() + _INSPECTOR_TRUNCATED
+
+
+def _bounded_items(items: list[str], max_count: int, max_chars: int) -> list[str]:
+    selected: list[str] = []
+    used = 0
+    for raw in items:
+        if len(selected) >= max_count or used >= max_chars:
+            break
+        text = str(raw).strip()
+        if not text:
+            continue
+        if not selected and len(text) > max_chars:
+            text = _hard_clip(text, max_chars)
+        if selected and used + len(text) + 1 > max_chars:
+            break
+        selected.append(text)
+        used += len(text) + 1
+    return selected
+
+
+def _prompt_messages_size(messages: list[Message]) -> int:
+    """Serialized character length of the chat messages (conservative guard)."""
+    try:
+        return len(json.dumps(messages))
+    except (TypeError, ValueError):
+        return sum(len(str(message.get("content") or "")) for message in messages)
+
+
 def build_inspector_messages(
     repo: RepoMeta,
     *,
@@ -599,63 +660,299 @@ def build_inspector_messages(
     deterministic_opportunities: list[InspectorOpportunity],
     include_ai_ideas: bool,
     max_issues: int,
+    workflows: dict[str, str] | None = None,
+    max_chars: int | None = INSPECTOR_MAX_PROMPT_CHARS,
 ) -> list[Message]:
-    lang_text = ", ".join(f"{name} {count}" for name, count in list(languages.items())[:6]) or (repo.language or "unknown")
-    docs_text = "\n\n".join(
-        f"--- {name} ---\n{truncate(text, 1800)}" for name, text in docs_snippets.items() if text
-    ) or "(none available)"
-    manifests_text = "\n\n".join(
-        f"--- {name} ---\n{truncate(text, 1400)}" for name, text in manifests.items() if text
-    ) or "(no package.json / pyproject.toml fetched)"
-    issue_lines: list[str] = []
-    for issue in issues[:max_issues]:
-        labels = ", ".join(issue.labels) if issue.labels else "(none)"
-        assignees = ", ".join(issue.assignees) if issue.assignees else "(unassigned)"
-        issue_lines.append(
-            f"- #{issue.number} {issue.title}\n"
-            f"  Labels: {labels} | Assignees: {assignees} | Comments: {issue.comments_count} | "
-            f"Updated: {issue.updated_at.isoformat() if issue.updated_at else 'unknown'}\n"
-            f"  Body: {truncate(issue.body, 1400) or '(empty body)'}"
-        )
-    issues_text = "\n".join(issue_lines) if issue_lines else "(no open issues returned)"
-    fallback_lines = [
-        f"- [{opp.category}] {opp.title} — evidence: {opp.evidence}"
-        for opp in deterministic_opportunities[:6]
-    ]
-    fallback_text = "\n".join(fallback_lines) if fallback_lines else "(none)"
-    user = (
-        f"REPOSITORY: {repo.full_name}\n"
-        f"Description: {repo.description or '(none)'}\n"
-        f"Languages: {lang_text}\nStack: {', '.join(stack) or (repo.language or 'unknown')}\n"
-        f"Stars: {repo.stars} | Forks: {repo.forks} | License: {repo.license or 'unknown'} | "
-        f"Default branch: {repo.default_branch}\n"
-        f"Topics: {', '.join(repo.topics) if repo.topics else '(none)'}\n"
-        f"Last pushed: {repo.pushed_at.isoformat() if repo.pushed_at else 'unknown'}\n\n"
-        f"HEALTH SIGNALS:\n"
-        f"- Open PRs: {signals.open_prs if signals.open_prs is not None else 'unknown'}\n"
-        f"- Maintainer speed: {signals.maintainer_speed} | median merge hours: "
-        f"{signals.median_merge_hours if signals.median_merge_hours is not None else 'unknown'}\n"
-        f"- Closed PRs sampled: {signals.closed_prs_sampled} (merged {signals.merged_prs_sampled}, "
-        f"outside contributors {signals.outside_merged_prs})\n"
-        f"- First-time friendliness: {signals.first_time_friendliness if signals.first_time_friendliness is not None else 'unknown'}\n"
-        f"- Commits last 30d: {signals.commits_last_30d if signals.commits_last_30d is not None else 'unknown'}\n"
-        f"- CI status: {ci_status} | workflows: {', '.join(ci_workflows) or 'none'}\n"
-        f"- Tests detected: {'yes' if has_tests else 'no'}\n"
-        f"- CONTRIBUTING: {'yes' if has_contributing else 'no'}"
-        f"{f' ({contributing_path})' if contributing_path else ''}\n\n"
-        f"TOP-LEVEL TREE:\n{', '.join(top_level_tree) or '(unavailable)'}\n\n"
-        f"FILE TREE (trimmed, {len(tree)} entries):\n"
-        + ("\n".join(tree[:140]) if tree else "(unavailable)")
-        + f"\n\nDOCS:\n{docs_text}\n\nMANIFESTS:\n{manifests_text}\n\n"
-        + (f"OPEN ISSUES ({len(issues[:max_issues])}):\n{issues_text}\n\n")
-        + f"DETERMINISTIC CANDIDATE OPPORTUNITIES (reference only; improve or replace with better evidence):\n{fallback_text}\n\n"
-        + (
-            "Analyze every supplied open issue and propose 3-6 proactive unfiled-PR opportunities."
-            if include_ai_ideas
-            else "Analyze every supplied open issue; do not propose opportunities (return an empty opportunities array)."
-        )
+    """Build a budgeted inspector prompt.
+
+    Repo context is capped per field first; if the assembled prompt is still
+    over ``max_chars`` the lowest-value context is shed progressively
+    (workflow excerpts, then older issue bodies, then extra tree entries, then
+    ancillary excerpts) before the final exact clamp.
+    """
+    system = INSPECTOR_SYSTEM
+    budget = max(
+        64,
+        int(max_chars) if max_chars is not None and int(max_chars) > 0 else INSPECTOR_MAX_PROMPT_CHARS,
     )
-    return [{"role": "system", "content": INSPECTOR_SYSTEM}, {"role": "user", "content": user}]
+
+    workflow_texts = workflows if isinstance(workflows, dict) else {}
+    input_issues = list(issues[: max(0, int(max_issues))])
+
+    def _issue_timestamp(issue: IssueCandidate) -> float:
+        value = issue.updated_at or issue.created_at
+        try:
+            return value.timestamp() if value is not None else 0.0
+        except Exception:  # noqa: BLE001 - malformed synthetic timestamps
+            return 0.0
+
+    # "Older" first when deciding whose issue body to drop under pressure.
+    oldest_first = sorted(
+        range(len(input_issues)),
+        key=lambda idx: (_issue_timestamp(input_issues[idx]), input_issues[idx].number),
+    )
+
+    readme_limit = INSPECTOR_PROMPT_README_CHARS
+    contrib_limit = INSPECTOR_PROMPT_CONTRIBUTING_CHARS
+    manifest_limit = INSPECTOR_PROMPT_MANIFEST_CHARS
+    workflow_limit = INSPECTOR_PROMPT_WORKFLOW_CHARS
+    workflow_max = INSPECTOR_PROMPT_MAX_WORKFLOWS
+    tree_entries = INSPECTOR_PROMPT_TREE_ENTRIES
+    tree_chars = INSPECTOR_PROMPT_TREE_CHARS
+    top_entries = INSPECTOR_PROMPT_TOP_LEVEL_ENTRIES
+    top_chars = INSPECTOR_PROMPT_TOP_LEVEL_CHARS
+    body_limits = [INSPECTOR_PROMPT_ISSUE_BODY_CHARS] * len(input_issues)
+    fallback_max = INSPECTOR_PROMPT_MAX_FALLBACK_OPPS
+    include_docs = True
+    include_manifests = True
+    compact_issues = False
+
+    def render() -> list[Message]:
+        title_limit = 90 if compact_issues else INSPECTOR_PROMPT_ISSUE_TITLE_CHARS
+        label_limit = 45 if compact_issues else INSPECTOR_PROMPT_ISSUE_LABEL_CHARS
+        assignee_limit = 30 if compact_issues else INSPECTOR_PROMPT_ISSUE_ASSIGNEE_CHARS
+        fallback_limit = 80 if compact_issues else 160
+
+        lang_text = _hard_clip(
+            ", ".join(f"{name} {count}" for name, count in list(languages.items())[:6])
+            or (repo.language or "unknown"),
+            180,
+        )
+        stack_text = _hard_clip(
+            ", ".join(str(item) for item in stack[:6]) or (repo.language or "unknown"), 180
+        )
+        description = _hard_clip((repo.description or "(none)").strip(), 300)
+        topics_text = _hard_clip(", ".join(str(t) for t in repo.topics[:8]) or "(none)", 160)
+
+        docs_text = "(omitted to fit prompt budget)"
+        if include_docs:
+            docs_parts: list[str] = []
+            for name, text in list(docs_snippets.items())[:3]:
+                if not text:
+                    continue
+                limit = readme_limit if str(name).upper().startswith("README") else contrib_limit
+                excerpt = _hard_clip(str(text).strip(), limit)
+                if excerpt:
+                    docs_parts.append(f"--- {name} ---\n{excerpt}")
+            docs_text = "\n\n".join(docs_parts) or "(none available)"
+
+        manifests_text = "(omitted to fit prompt budget)"
+        if include_manifests:
+            manifest_parts: list[str] = []
+            for name, text in list(manifests.items())[:INSPECTOR_PROMPT_MAX_MANIFESTS]:
+                if not text:
+                    continue
+                excerpt = _hard_clip(str(text).strip(), manifest_limit)
+                if excerpt:
+                    manifest_parts.append(f"--- {name} ---\n{excerpt}")
+            manifests_text = "\n\n".join(manifest_parts) or "(no package.json / pyproject.toml fetched)"
+
+        workflow_text = "(omitted to fit prompt budget)"
+        if workflow_max > 0 and workflow_limit > 0 and workflow_texts:
+            ordered_paths = [path for path in ci_workflows if path in workflow_texts]
+            ordered_paths.extend(path for path in workflow_texts if path not in ordered_paths)
+            workflow_parts: list[str] = []
+            for path in ordered_paths[:workflow_max]:
+                text = workflow_texts.get(path)
+                if not text:
+                    continue
+                excerpt = _hard_clip(str(text).strip(), workflow_limit)
+                if excerpt:
+                    workflow_parts.append(f"--- {path} ---\n{excerpt}")
+            workflow_text = "\n\n".join(workflow_parts) or "(no workflow text fetched)"
+        elif not workflow_texts:
+            workflow_text = "(no workflow text fetched)"
+
+        selected_tree = (
+            _bounded_items([str(p) for p in tree], tree_entries, tree_chars)
+            if tree_entries > 0 and tree_chars > 0
+            else []
+        )
+        if selected_tree:
+            tree_text = "\n".join(selected_tree)
+            tree_header = (
+                f"FILE TREE (trimmed, showing {len(selected_tree)} of {len(tree)} entries):"
+            )
+        else:
+            tree_text = "(omitted or unavailable)"
+            tree_header = f"FILE TREE (trimmed, 0 of {len(tree)} entries):"
+
+        selected_top = (
+            _bounded_items([str(p) for p in top_level_tree], top_entries, top_chars)
+            if top_entries > 0 and top_chars > 0
+            else []
+        )
+        top_text = ", ".join(selected_top) or "(omitted or unavailable)"
+
+        issue_lines: list[str] = []
+        for idx, issue in enumerate(input_issues):
+            labels = _hard_clip(", ".join(issue.labels) or "(none)", label_limit)
+            assignees = _hard_clip(", ".join(issue.assignees) or "(unassigned)", assignee_limit)
+            title = _hard_clip(issue.title.strip() or "(untitled)", title_limit)
+            updated = (
+                issue.updated_at.date().isoformat() if issue.updated_at is not None else "unknown"
+            )
+            line = (
+                f"- #{issue.number} {title} | labels: {labels} | "
+                f"assignees: {assignees} | updated: {updated}"
+            )
+            limit = body_limits[idx]
+            if limit > 0:
+                body = _hard_clip((issue.body or "").strip(), limit) or "(empty body)"
+                line += f"\n  Body: {body}"
+            issue_lines.append(line)
+        issues_text = "\n".join(issue_lines) if issue_lines else "(no open issues returned)"
+
+        fallback_lines: list[str] = []
+        if fallback_max > 0 and deterministic_opportunities:
+            for opp in deterministic_opportunities[:fallback_max]:
+                fallback_lines.append(
+                    f"- [{opp.category}] {_hard_clip(opp.title.strip(), 100)} — "
+                    f"evidence: {_hard_clip(opp.evidence.strip(), fallback_limit)}"
+                )
+        fallback_text = "\n".join(fallback_lines) if fallback_lines else "(none)"
+
+        ci_names = _hard_clip(", ".join(str(w) for w in ci_workflows[:4]) or "none", 180)
+        contributing_hint = _hard_clip(str(contributing_path), 120) if contributing_path else ""
+        user = (
+            f"REPOSITORY: {repo.full_name}\n"
+            f"Description: {description}\n"
+            f"Languages: {lang_text}\nStack: {stack_text}\n"
+            f"Stars: {repo.stars} | Forks: {repo.forks} | License: {repo.license or 'unknown'} | "
+            f"Default branch: {repo.default_branch}\n"
+            f"Topics: {topics_text}\n"
+            f"Last pushed: {repo.pushed_at.isoformat() if repo.pushed_at else 'unknown'}\n\n"
+            f"HEALTH SIGNALS:\n"
+            f"- Open PRs: {signals.open_prs if signals.open_prs is not None else 'unknown'}\n"
+            f"- Maintainer speed: {signals.maintainer_speed} | median merge hours: "
+            f"{signals.median_merge_hours if signals.median_merge_hours is not None else 'unknown'}\n"
+            f"- Closed PRs sampled: {signals.closed_prs_sampled} (merged {signals.merged_prs_sampled}, "
+            f"outside contributors {signals.outside_merged_prs})\n"
+            f"- First-time friendliness: {signals.first_time_friendliness if signals.first_time_friendliness is not None else 'unknown'}\n"
+            f"- Commits last 30d: {signals.commits_last_30d if signals.commits_last_30d is not None else 'unknown'}\n"
+            f"- CI status: {ci_status} | workflows: {ci_names}\n"
+            f"- Tests detected: {'yes' if has_tests else 'no'}\n"
+            f"- CONTRIBUTING: {'yes' if has_contributing else 'no'}"
+            f"{f' ({contributing_hint})' if contributing_hint else ''}\n\n"
+            f"TOP-LEVEL TREE:\n{top_text}\n\n"
+            f"{tree_header}\n{tree_text}\n\n"
+            f"DOCS:\n{docs_text}\n\nMANIFESTS:\n{manifests_text}\n\n"
+            f"WORKFLOWS:\n{workflow_text}\n\n"
+            f"OPEN ISSUES ({len(input_issues)}):\n{issues_text}\n\n"
+            f"DETERMINISTIC CANDIDATE OPPORTUNITIES (reference only; improve or replace with better evidence):\n{fallback_text}\n\n"
+            + (
+                "Analyze every supplied open issue and propose 3-6 proactive unfiled-PR opportunities."
+                if include_ai_ideas
+                else "Analyze every supplied open issue; do not propose opportunities (return an empty opportunities array)."
+            )
+        )
+        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+    messages = render()
+    if _prompt_messages_size(messages) <= budget:
+        return messages
+
+    # 1. Extra workflow lines are the least dense context: halve then drop.
+    if workflow_max > 0 or workflow_limit > 0:
+        workflow_limit = min(workflow_limit, 350)
+        workflow_max = min(workflow_max, 1)
+        messages = render()
+        if _prompt_messages_size(messages) <= budget:
+            return messages
+        workflow_max = 0
+        messages = render()
+        if _prompt_messages_size(messages) <= budget:
+            return messages
+
+    # 2. Trim older issue bodies, then all bodies, then omit oldest-first.
+    half = max(1, len(body_limits) // 2)
+    for idx in oldest_first[:half]:
+        body_limits[idx] = min(body_limits[idx], 140)
+    messages = render()
+    if _prompt_messages_size(messages) <= budget:
+        return messages
+
+    for idx in oldest_first:
+        body_limits[idx] = min(body_limits[idx], 140)
+    messages = render()
+    if _prompt_messages_size(messages) <= budget:
+        return messages
+
+    for idx in oldest_first:
+        if body_limits[idx] == 0:
+            continue
+        body_limits[idx] = 0
+        messages = render()
+        if _prompt_messages_size(messages) <= budget:
+            return messages
+
+    # 3. Shed extra file-tree entries while keeping the most useful prefix.
+    for entries, chars in ((60, 1500), (25, 700), (10, 300), (0, 0)):
+        tree_entries, tree_chars = entries, chars
+        top_entries = min(top_entries, 20)
+        top_chars = min(top_chars, 300)
+        messages = render()
+        if _prompt_messages_size(messages) <= budget:
+            return messages
+
+    # 4. Ancillary excerpts and issue metadata.
+    for step in ("fallback", "docs", "compact", "manifests", "top"):
+        if step == "fallback":
+            fallback_max = 0
+        elif step == "docs":
+            readme_limit = min(readme_limit, 600)
+            contrib_limit = min(contrib_limit, 400)
+        elif step == "compact":
+            compact_issues = True
+        elif step == "manifests":
+            include_docs = False
+            include_manifests = False
+        elif step == "top":
+            top_entries = 0
+            top_chars = 0
+        messages = render()
+        if _prompt_messages_size(messages) <= budget:
+            return messages
+
+    # 5. Exact hard guard: never send a prompt larger than the configured budget.
+    system_content = system
+    if _prompt_messages_size(
+        [{"role": "system", "content": system_content}, {"role": "user", "content": ""}]
+    ) > budget:
+        envelope = _prompt_messages_size(
+            [{"role": "system", "content": ""}, {"role": "user", "content": ""}]
+        )
+        system_content = _hard_clip(system, max(0, budget - envelope - 256))
+        while system_content and _prompt_messages_size(
+            [{"role": "system", "content": system_content}, {"role": "user", "content": ""}]
+        ) > budget:
+            over = (
+                _prompt_messages_size(
+                    [{"role": "system", "content": system_content}, {"role": "user", "content": ""}]
+                )
+                - budget
+            )
+            system_content = _hard_clip(
+                system_content, max(0, len(system_content) - max(1, over) - 8)
+            )
+    user_content = str(messages[1].get("content") or "") if len(messages) > 1 else ""
+    remaining = max(
+        0,
+        budget
+        - _prompt_messages_size(
+            [{"role": "system", "content": system_content}, {"role": "user", "content": ""}]
+        ),
+    )
+    user_content = _hard_clip(user_content, remaining)
+    guarded: list[Message] = [
+        {"role": "system", "content": system_content},
+        {"role": "user", "content": user_content},
+    ]
+    while guarded[1]["content"] and _prompt_messages_size(guarded) > budget:
+        over = _prompt_messages_size(guarded) - budget
+        current = str(guarded[1]["content"])
+        guarded[1]["content"] = _hard_clip(current, max(0, len(current) - max(1, over) - 8))
+    return guarded
 
 
 def inspector_schema_hint() -> str:

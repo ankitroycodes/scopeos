@@ -27,9 +27,26 @@ from .github_client import (
     map_closed_pull,
     map_issue,
 )
-from .llm_client import LLMError, capture_llm_traces, is_offline_error
+from .llm_client import (
+    LLMError,
+    capture_llm_traces,
+    is_context_length_error,
+    is_offline_error,
+)
 from .preferences import issue_identity
-from .prompts import truncate
+from .prompts import (
+    INSPECTOR_PROMPT_CONTRIBUTING_CHARS,
+    INSPECTOR_PROMPT_MANIFEST_CHARS,
+    INSPECTOR_PROMPT_MAX_MANIFESTS,
+    INSPECTOR_PROMPT_MAX_WORKFLOWS,
+    INSPECTOR_PROMPT_README_CHARS,
+    INSPECTOR_PROMPT_TOP_LEVEL_CHARS,
+    INSPECTOR_PROMPT_TOP_LEVEL_ENTRIES,
+    INSPECTOR_PROMPT_TREE_CHARS,
+    INSPECTOR_PROMPT_TREE_ENTRIES,
+    INSPECTOR_PROMPT_WORKFLOW_CHARS,
+    truncate,
+)
 from .repo_policy import detect_ci_workflows, detect_has_tests, summarize_closed_pulls
 from .schemas import (
     CiStatus,
@@ -55,6 +72,7 @@ from .schemas import (
 logger = logging.getLogger(__name__)
 
 INSPECTOR_OFFLINE_WARNING = "AI endpoint unreachable; switched to deterministic mode."
+INSPECTOR_CONTEXT_LIMIT_WARNING = "Prompt exceeded the model context window; switched to deterministic mode."
 COMMIT_WINDOW_DAYS = 30
 INSPECTOR_TREE_ENTRIES = 240
 MAX_OPPORTUNITIES = 6
@@ -106,6 +124,49 @@ class InspectorContext:
         return self.docs.contributing_path
 
     def llm_context(self) -> dict[str, Any]:
+        """Return trimmed copies of repo context for prompt construction.
+
+        Full context stays on the dataclass for deterministic analysis; only
+        compact excerpts are handed to the model prompt.
+        """
+        docs_snippets: dict[str, str] = {}
+        for name, text in list(self.docs_snippets.items())[:3]:
+            if not text:
+                continue
+            limit = (
+                INSPECTOR_PROMPT_README_CHARS
+                if str(name).upper().startswith("README")
+                else INSPECTOR_PROMPT_CONTRIBUTING_CHARS
+            )
+            clipped = truncate(text, limit)
+            if clipped:
+                docs_snippets[str(name)] = clipped
+        manifests = {
+            str(name): truncate(text, INSPECTOR_PROMPT_MANIFEST_CHARS)
+            for name, text in list(self.manifests.items())[:INSPECTOR_PROMPT_MAX_MANIFESTS]
+            if text
+        }
+        workflows = {
+            str(name): truncate(text, INSPECTOR_PROMPT_WORKFLOW_CHARS)
+            for name, text in list(self.workflow_texts.items())[:INSPECTOR_PROMPT_MAX_WORKFLOWS]
+            if text
+        }
+
+        def bounded(items: list[str], max_count: int, max_chars: int) -> list[str]:
+            chosen: list[str] = []
+            used = 0
+            for raw in items[:max_count]:
+                text = " ".join(str(raw).split())
+                if not text:
+                    continue
+                if len(text) > 220:
+                    text = text[:220] + "…"
+                if chosen and used + len(text) + 1 > max_chars:
+                    break
+                chosen.append(text)
+                used += len(text) + 1
+            return chosen
+
         return {
             "languages": self.languages,
             "stack": self.stack,
@@ -115,10 +176,17 @@ class InspectorContext:
             "has_contributing": self.has_contributing,
             "contributing_path": self.contributing_path,
             "has_tests": self.has_tests,
-            "top_level_tree": self.top_level_tree,
-            "tree": self.tree,
-            "docs_snippets": self.docs_snippets,
-            "manifests": self.manifests,
+            "top_level_tree": bounded(
+                self.top_level_tree,
+                INSPECTOR_PROMPT_TOP_LEVEL_ENTRIES,
+                INSPECTOR_PROMPT_TOP_LEVEL_CHARS,
+            ),
+            "tree": bounded(
+                self.tree, INSPECTOR_PROMPT_TREE_ENTRIES, INSPECTOR_PROMPT_TREE_CHARS
+            ),
+            "docs_snippets": docs_snippets,
+            "manifests": manifests,
+            "workflow_texts": workflows,
             "deterministic_opportunities": self.deterministic_opportunities,
         }
 
@@ -1625,7 +1693,9 @@ def build_deterministic_opportunities(ctx: InspectorContext) -> list[InspectorOp
 
 
 def _describe_error(exc: BaseException) -> str:
-    detail = str(exc).strip()
+    detail = " ".join(str(exc).strip().split())
+    if len(detail) > 220:
+        detail = detail[:217].rstrip() + "..."
     return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
@@ -1852,10 +1922,14 @@ async def inspect_repository(
     if ai_error is not None:
         mode = "deterministic"
         detail = _describe_error(ai_error)
-        mode_reason = f"AI unavailable; used deterministic analysis ({detail})."
         if is_offline_error(ai_error):
+            mode_reason = f"AI unavailable; used deterministic analysis ({detail})."
             warnings.append(INSPECTOR_OFFLINE_WARNING)
+        elif is_context_length_error(ai_error):
+            mode_reason = "AI prompt exceeded the model context window; used deterministic analysis."
+            warnings.append(INSPECTOR_CONTEXT_LIMIT_WARNING)
         else:
+            mode_reason = f"AI unavailable; used deterministic analysis ({detail})."
             warnings.append(f"AI inspection failed ({detail}); showed deterministic analysis.")
 
     final_issues = deterministic_issues

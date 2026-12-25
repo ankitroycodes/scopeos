@@ -10,11 +10,19 @@ from fastapi.testclient import TestClient
 
 from backend.config import Settings
 from backend.db import Storage
+from backend.github_client import RepoDocs
 from backend.inspector import (
+    INSPECTOR_CONTEXT_LIMIT_WARNING,
     INSPECTOR_OFFLINE_WARNING,
     inspect_repository,
 )
+from backend.llm_client import LLMClient, is_context_length_error
 from backend.main import create_app
+from backend.prompts import (
+    INSPECTOR_MAX_PROMPT_CHARS,
+    INSPECTOR_PROMPT_ISSUE_BODY_CHARS,
+    build_inspector_messages,
+)
 from backend.schemas import (
     ClosedPR,
     InspectorAIResult,
@@ -239,9 +247,8 @@ class MockInspectorLLM:
         )
 
 
-def make_settings(tmp_path) -> Settings:
-    return Settings(
-        _env_file=None,
+def make_settings(tmp_path, **overrides) -> Settings:
+    data = dict(
         github_token="",
         supabase_url="",
         supabase_service_key="",
@@ -250,6 +257,8 @@ def make_settings(tmp_path) -> Settings:
         llm_timeout_seconds=1.0,
         retry_max_attempts=1,
     )
+    data.update(overrides)
+    return Settings(_env_file=None, **data)
 
 
 class InspectorPipelineStub:
@@ -482,4 +491,275 @@ def test_inspector_endpoint_works_with_offline_llm(tmp_path):
         assert 3 <= len(data["opportunities"]) <= 6
         assert any("deterministic" in warning.lower() for warning in data["warnings"])
         assert data["repo"]["full_name"] == "acme/tool"
+    asyncio.run(storage.aclose())
+
+
+# ---------------------------------------------------------------------------
+# Prompt budget + context-length fallback
+# ---------------------------------------------------------------------------
+
+
+def _large_inspector_inputs():
+    repo = make_repo(description="Large synthetic repo " + "D" * 4000, topics=["cli"] * 50)
+    signals = RepoSignals(
+        open_prs=4,
+        closed_prs_sampled=10,
+        merged_prs_sampled=8,
+        outside_merged_prs=6,
+        median_merge_hours=12.0,
+        maintainer_speed="fast",
+        first_time_friendliness=0.8,
+        commits_last_30d=30,
+        has_contributing=True,
+        has_ci=True,
+        has_tests=True,
+    )
+    issues = [
+        make_issue(
+            number,
+            f"Fix parser edge case {number} " + "T" * 500,
+            body="BODY-CONTENT " * 1000,
+            labels=["good first issue", "bug"] + [f"label-{j}" for j in range(20)],
+            assignees=["a-very-long-assignee-name"] * 5,
+        )
+        for number in range(1, 7)
+    ]
+    opportunities = [
+        InspectorOpportunity(
+            title=f"Opportunity {i} " + "O" * 200,
+            category="tests",
+            evidence="EVIDENCE-CONTENT " * 100,
+            evidence_path="src/app.py",
+            effort="<1h",
+            why_mergeable="Small change.",
+            proposed_pr_steps=["Step"],
+        )
+        for i in range(1, 7)
+    ]
+    return dict(
+        repo=repo,
+        languages={"Python": 900, "Shell": 100, "JavaScript": 50},
+        stack=["Python", "Shell", "cli", "testing"],
+        signals=signals,
+        ci_status="configured",
+        ci_workflows=[".github/workflows/ci.yml", ".github/workflows/release.yml"],
+        has_contributing=True,
+        contributing_path="CONTRIBUTING.md",
+        has_tests=True,
+        top_level_tree=[f"top_{i:03d}" for i in range(200)],
+        tree=[f"src/module_{i:04d}/file_{i}.py" for i in range(500)],
+        docs_snippets={
+            "README": "README-CONTENT " * 5000,
+            "CONTRIBUTING.md": "CONTRIBUTING-CONTENT " * 5000,
+        },
+        manifests={
+            "package.json": "PKG-CONTENT " * 5000,
+            "pyproject.toml": "PYPROJECT-CONTENT " * 5000,
+        },
+        issues=issues,
+        deterministic_opportunities=opportunities,
+        include_ai_ideas=True,
+        max_issues=6,
+        workflows={
+            ".github/workflows/ci.yml": "WORKFLOW-CONTENT " * 5000,
+            ".github/workflows/release.yml": "RELEASE-WORKFLOW-CONTENT " * 5000,
+        },
+    )
+
+
+def _prompt_size(messages: list[dict[str, str]]) -> int:
+    return sum(len(message["content"]) for message in messages)
+
+
+def test_inspector_prompt_truncates_large_synthetic_context_within_budget():
+    kwargs = _large_inspector_inputs()
+
+    messages = build_inspector_messages(max_chars=INSPECTOR_MAX_PROMPT_CHARS, **kwargs)
+    assert _prompt_size(messages) <= INSPECTOR_MAX_PROMPT_CHARS
+    user = messages[1]["content"]
+    assert "REPOSITORY: acme/tool" in user
+
+    # Per-field caps: no giant single field survives in the prompt.
+    assert user.count("README-CONTENT") <= 100
+    assert user.count("CONTRIBUTING-CONTENT") <= 50
+    assert user.count("PKG-CONTENT") <= 100
+    assert user.count("PYPROJECT-CONTENT") <= 100
+    assert user.count("WORKFLOW-CONTENT") <= 100
+    assert user.count("RELEASE-WORKFLOW-CONTENT") <= 80
+    assert 0 < user.count("src/module_") <= 110
+    assert "src/module_0499" not in user
+    assert 0 < user.count("top_") <= 30
+    assert "Comments:" not in user
+    body_lines = [
+        line for line in user.splitlines() if line.strip().startswith("Body:")
+    ]
+    assert body_lines
+    for line in body_lines:
+        assert len(line.split("Body:", 1)[1].strip()) <= INSPECTOR_PROMPT_ISSUE_BODY_CHARS
+
+    # Smaller budgets progressively shed lower-priority context and still fit.
+    small = build_inspector_messages(max_chars=5000, **kwargs)
+    assert _prompt_size(small) <= 5000
+    assert "REPOSITORY: acme/tool" in small[1]["content"]
+    tiny = build_inspector_messages(max_chars=3600, **kwargs)
+    assert _prompt_size(tiny) <= 3600
+
+
+def test_inspector_max_prompt_chars_default_and_env_override(monkeypatch):
+    monkeypatch.delenv("INSPECTOR_MAX_PROMPT_CHARS", raising=False)
+    assert INSPECTOR_MAX_PROMPT_CHARS == 28000
+    assert Settings(_env_file=None).inspector_max_prompt_chars == 28000
+    monkeypatch.setenv("INSPECTOR_MAX_PROMPT_CHARS", "16384")
+    assert Settings(_env_file=None).inspector_max_prompt_chars == 16384
+
+
+@pytest.mark.asyncio
+async def test_inspector_llm_client_enforces_configured_prompt_budget(tmp_path):
+    gh = build_github()
+    gh.docs["acme/tool"] = RepoDocs(
+        contributing_path="CONTRIBUTING.md",
+        readme_text="README-HUGE " * 5000,
+    )
+    gh.trees["acme/tool"] = [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "README.md",
+        "CONTRIBUTING.md",
+        "package.json",
+        "pyproject.toml",
+        "src/app.py",
+        "tests/test_app.py",
+    ] + [f"src/mod_{i:03d}/file_{i}.py" for i in range(300)]
+    gh.files[("acme/tool", "CONTRIBUTING.md")] = "CONTRIB-HUGE " * 5000
+    gh.files[("acme/tool", "package.json")] = (
+        '{"name":"tool","scripts":{"test":"pytest"},"description":"' + "P" * 30000 + '"}'
+    )
+    gh.files[("acme/tool", "pyproject.toml")] = '[project]\nname="tool"\n' + "Q" * 30000
+    gh.files[("acme/tool", ".github/workflows/ci.yml")] = "CI-WORKFLOW " * 5000
+    gh.files[("acme/tool", ".github/workflows/release.yml")] = "RELEASE-WORKFLOW " * 5000
+    gh.open_issues["acme/tool"] = [
+        make_issue(
+            number,
+            f"Fix issue {number} " + "T" * 400,
+            body="ISSUE-BODY-CONTENT " * 1000,
+        )
+        for number in range(1, 21)
+    ]
+
+    settings = make_settings(tmp_path, inspector_max_prompt_chars=9000)
+    client = LLMClient(settings, client=object())
+    captured: list[list[dict[str, str]]] = []
+
+    async def fake_structured(messages, model_cls, schema_hint, **kwargs):
+        captured.append(messages)
+        return InspectorAIResult(issues=[], opportunities=[])
+
+    client._structured = fake_structured  # type: ignore[method-assign]
+    result = await inspect_repository(
+        "acme/tool",
+        github=gh,
+        llm=client,
+        settings=settings,
+        max_issues=12,
+        now=NOW,
+    )
+
+    assert len(captured) == 1
+    prompt = captured[0]
+    assert _prompt_size(prompt) <= 9000
+    user = prompt[1]["content"]
+    assert "REPOSITORY: acme/tool" in user
+    assert "ISSUE-BODY-CONTENT" * 20 not in user
+    for line in user.splitlines():
+        if line.strip().startswith("Body:"):
+            assert len(line.split("Body:", 1)[1].strip()) <= INSPECTOR_PROMPT_ISSUE_BODY_CHARS
+    # Deterministic fallback tracks still populate the result around AI analysis.
+    assert result.issues and 3 <= len(result.opportunities) <= 6
+
+
+class BadRequestError(Exception):
+    """Stand-in for openai.BadRequestError (400 from the model endpoint)."""
+
+    status_code = 400
+
+
+def _context_limit_error() -> BadRequestError:
+    return BadRequestError(
+        "Error code: 400 - {'error': {'message': \"This model's maximum context "
+        "length is 8192 tokens. However, you requested 8500 tokens (3000 in the "
+        "messages, 5500 in the completion).\", 'type': 'invalid_request_error'}}"
+    )
+
+
+class _FailingCompletions:
+    def __init__(self, exc: Exception):
+        self.exc = exc
+        self.calls = 0
+
+    async def create(self, **kwargs):
+        self.calls += 1
+        raise self.exc
+
+
+class _FailingChat:
+    def __init__(self, exc: Exception):
+        self.completions = _FailingCompletions(exc)
+
+
+class FailingOpenAIClient:
+    def __init__(self, exc: Exception):
+        self.chat = _FailingChat(exc)
+
+
+@pytest.mark.asyncio
+async def test_inspector_context_length_bad_request_falls_back_deterministically(tmp_path):
+    exc = _context_limit_error()
+    assert is_context_length_error(exc)
+    assert is_context_length_error(
+        RuntimeError(f"LLM request failed: BadRequestError: {exc}")
+    )
+
+    gh = build_github()
+    settings = make_settings(tmp_path)
+    openai_client = FailingOpenAIClient(exc)
+    client = LLMClient(settings, client=openai_client)  # type: ignore[arg-type]
+    result = await inspect_repository(
+        "acme/tool",
+        github=gh,
+        llm=client,
+        settings=settings,
+        max_issues=8,
+        now=NOW,
+    )
+
+    assert openai_client.chat.completions.calls == 1  # no retry / no JSON-mode retry
+    assert result.mode == "deterministic"
+    assert result.mode_reason and "context window" in result.mode_reason.lower()
+    assert result.warnings == [INSPECTOR_CONTEXT_LIMIT_WARNING]
+    assert result.issues and all(item.deterministic for item in result.issues)
+    assert 3 <= len(result.opportunities) <= 6
+    assert any(trace.status == "error" for trace in result.trace)
+
+
+def test_inspector_endpoint_handles_context_length_bad_request(tmp_path):
+    settings = make_settings(tmp_path)
+    storage = Storage(settings)
+    gh = build_github()
+    client = LLMClient(
+        settings, client=FailingOpenAIClient(_context_limit_error())  # type: ignore[arg-type]
+    )
+    pipeline = InspectorPipelineStub(settings, storage, gh, client)
+    app = create_app(settings, pipeline=pipeline)
+    with TestClient(app) as http:
+        response = http.post(
+            "/repos/inspect",
+            json={"repo": "acme/tool", "max_issues": 6},
+            headers={"X-Client-Id": "context-limit-client"},
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["mode"] == "deterministic"
+        assert INSPECTOR_CONTEXT_LIMIT_WARNING in data["warnings"]
+        assert data["mode_reason"] and "context window" in data["mode_reason"].lower()
+        assert data["issues"] and 3 <= len(data["opportunities"]) <= 6
     asyncio.run(storage.aclose())

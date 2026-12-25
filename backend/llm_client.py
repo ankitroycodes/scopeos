@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 
 from .config import Settings
 from .prompts import (
+    INSPECTOR_MAX_PROMPT_CHARS,
     build_game_plan_messages,
     build_inspector_messages,
     build_query_messages,
@@ -189,6 +190,42 @@ def _status_code(exc: Exception) -> int | None:
     return code if isinstance(code, int) else None
 
 
+_CONTEXT_LIMIT_FRAGMENTS = (
+    "maximum context length",
+    "context_length_exceeded",
+    "context length",
+    "context window",
+    "too many tokens",
+    "reduce the length",
+    "prompt is too long",
+    "input is too long",
+    "max_model_len",
+    "max model len",
+)
+_CONTEXT_LIMIT_HINTS = ("context", "token", "too long", "max_model_len", "input length", "maximum length")
+
+
+def is_context_length_error(exc: BaseException | None) -> bool:
+    """True when the endpoint rejected a prompt for exceeding its context size."""
+    if exc is None:
+        return False
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        message = str(current).lower()
+        if any(fragment in message for fragment in _CONTEXT_LIMIT_FRAGMENTS):
+            return True
+        name = type(current).__name__.lower()
+        code = getattr(current, "status_code", None)
+        if ("badrequest" in name or code in (400, 413, 422)) and any(
+            hint in message for hint in _CONTEXT_LIMIT_HINTS
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _is_retryable(exc: Exception) -> bool:
     code = _status_code(exc)
     if code is not None:
@@ -198,6 +235,8 @@ def _is_retryable(exc: Exception) -> bool:
 
 
 def _is_json_mode_rejected(exc: Exception) -> bool:
+    if is_context_length_error(exc):
+        return False
     code = _status_code(exc)
     if code not in (400, 404, 415, 422):
         return False
@@ -617,12 +656,18 @@ class LLMClient:
         manifests = ctx_value("manifests", {})
         if not isinstance(manifests, dict):
             manifests = {}
+        workflow_texts = ctx_value("workflow_texts", {})
+        if not isinstance(workflow_texts, dict):
+            workflow_texts = {}
         ci_workflows = ctx_value("ci_workflows", [])
         if not isinstance(ci_workflows, list):
             ci_workflows = []
         top_level_tree = ctx_value("top_level_tree", [])
         if not isinstance(top_level_tree, list):
             top_level_tree = []
+        max_prompt_chars = getattr(
+            self.settings, "inspector_max_prompt_chars", INSPECTOR_MAX_PROMPT_CHARS
+        )
         messages = build_inspector_messages(
             repo,
             languages=languages,
@@ -641,6 +686,8 @@ class LLMClient:
             deterministic_opportunities=opportunities,
             include_ai_ideas=include_ai_ideas,
             max_issues=max(1, int(max_issues if max_issues is not None else (len(issues) or 1))),
+            workflows=workflow_texts,
+            max_chars=max_prompt_chars,
         )
         result = await self._structured(
             messages,
