@@ -12,6 +12,7 @@ Stages:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections import Counter
@@ -21,6 +22,11 @@ from typing import Any, Awaitable, Callable
 
 from .config import Settings
 from .db import Storage
+from .deterministic import (
+    deterministic_game_plan,
+    deterministic_repo_fit_score,
+    deterministic_triage,
+)
 from .filters import allows_busywork, check_unassigned, classify_busywork, evaluate_issue, evaluate_repo_rules
 from .github_client import (
     GitHubClient,
@@ -31,6 +37,13 @@ from .github_client import (
     linked_open_prs_from_timeline,
 )
 from .llm_client import LLMClient, LLMError, capture_llm_traces
+from .preferences import (
+    apply_preference_weighting,
+    build_preference_weights,
+    extract_candidate_tags,
+    issue_identity,
+    repo_identity,
+)
 from .profile import build_profile, is_valid_handle
 from .prompts import fallback_query_plan, truncate
 from .query_utils import normalize_issue_query
@@ -46,6 +59,7 @@ from .repo_policy import (
 from .schemas import (
     FilterResult,
     IssueCandidate,
+    IssueFeedback,
     LLMTrace,
     Profile,
     ProfileRequest,
@@ -127,6 +141,8 @@ def _trim_comments(comments: list[list[dict[str, Any]]]) -> list[list[dict[str, 
 
 
 class Pipeline:
+    supports_client_id = True
+
     def __init__(
         self,
         settings: Settings,
@@ -217,7 +233,14 @@ class Pipeline:
     # Full scan
     # ------------------------------------------------------------------
 
-    async def run_scan(self, scan_id: str, request: ProfileRequest, emit: Emit | None = None) -> ScanResult:
+    async def run_scan(
+        self,
+        scan_id: str,
+        request: ProfileRequest,
+        emit: Emit | None = None,
+        *,
+        client_id: str = "anonymous",
+    ) -> ScanResult:
         """Run the scan while capturing every raw LLM call as a live trace event."""
         traces: list[LLMTrace] = []
 
@@ -235,7 +258,7 @@ class Pipeline:
                 )
 
         with capture_llm_traces(forward_trace):
-            return await self._run_scan(scan_id, request, emit=emit, traces=traces)
+            return await self._run_scan(scan_id, request, emit=emit, traces=traces, client_id=client_id)
 
     async def _run_scan(
         self,
@@ -244,6 +267,7 @@ class Pipeline:
         emit: Emit | None = None,
         *,
         traces: list[LLMTrace] | None = None,
+        client_id: str = "anonymous",
     ) -> ScanResult:
         start = time.perf_counter()
         warnings: list[str] = []
@@ -257,10 +281,47 @@ class Pipeline:
                 warnings.append(text)
                 logger.warning("scan %s: %s", scan_id, text)
 
+        def describe_error(exc: BaseException) -> str:
+            detail = str(exc).strip()
+            return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+
         llm_calls_start = self.llm.calls
         settings = self.settings
         max_stars = request.max_stars
         include_mega_repos = request.include_mega_repos
+
+        # Persistent done / not-interested history: hard exclusion keys plus
+        # soft preference weights for ranking.
+        feedback_items: list[IssueFeedback] = []
+        if self.storage is not None:
+            try:
+                feedback_items = await self.storage.list_feedback(client_id)
+            except Exception as exc:  # noqa: BLE001 - feedback is an enhancement
+                logger.warning("Could not load feedback history for %s: %s", client_id, exc)
+        hidden_issues: dict[str, str] = {}
+        hidden_repos: dict[str, str] = {}
+        for item in feedback_items:
+            if item.target_type == "repo":
+                hidden_repos[repo_identity(item.repo_full_name)] = item.state
+            else:
+                hidden_issues[issue_identity(item.repo_full_name, item.issue_number, item.issue_url)] = item.state
+        preference_weights = build_preference_weights(feedback_items)
+
+        # AI reliability accounting. Every model call is guarded by a timeout
+        # and try/except; failures fall through to the deterministic pipeline.
+        ai_successes = 0
+        ai_failures: list[str] = []
+        ai_timeout_budget = max(
+            0.05, float(settings.llm_timeout_seconds) * max(1, int(settings.retry_max_attempts))
+        )
+
+        def mark_ai_failure(reason: str) -> None:
+            text = str(reason) or "unknown error"
+            if text not in ai_failures:
+                ai_failures.append(text)
+
+        async def call_ai(coro: Awaitable[Any]) -> Any:
+            return await asyncio.wait_for(coro, timeout=ai_timeout_budget)
 
         # ---------------- Stage 1: profile ----------------
         await send("stage_started", "profile", "Building contributor profile…")
@@ -283,10 +344,14 @@ class Pipeline:
         # ---------------- Stage 2: discovery (repo-first) ----------------
         await send("stage_started", "discovery", "Generating targeted search queries…")
         try:
-            query_plan = await self.llm.generate_queries(profile)
+            query_plan = await call_ai(self.llm.generate_queries(profile))
+            if not query_plan.github_queries and not query_plan.repo_queries:
+                raise LLMError("empty query plan")
+            ai_successes += 1
             plan_source = "llm"
-        except LLMError as exc:
-            add_warning(f"LLM query generation failed ({exc}); using built-in search templates.")
+        except Exception as exc:  # noqa: BLE001 - any AI failure falls back deterministically
+            mark_ai_failure(f"query generation: {describe_error(exc)}")
+            add_warning(f"LLM query generation failed ({describe_error(exc)}); using built-in search templates.")
             query_plan = fallback_query_plan(
                 profile,
                 max_queries=settings.max_queries,
@@ -325,16 +390,22 @@ class Pipeline:
             },
         )
 
-        per_page = min(100, max(10, settings.max_issues_per_scan))
-        # One request per query either way; a larger page gives the profile-fit
-        # ranking far more candidates to choose from.
-        repo_per_page = min(100, max(30, settings.max_repos_per_scan * 6))
+        # Wider discovery: larger search pages, pagination, a complementary
+        # query mix, and bounded concurrency to respect GitHub search limits.
+        per_page = min(100, max(10, settings.max_issues_per_scan, int(settings.search_per_page)))
+        repo_per_page = min(
+            100, max(30, settings.max_repos_per_scan * 6, int(settings.search_per_page))
+        )
+        search_pages = max(1, min(10, int(settings.search_pages)))
+        search_sem = asyncio.Semaphore(max(1, int(settings.search_concurrency)))
         repo_candidates: dict[str, RepoMeta] = {}
         canonical_names: dict[str, str] = {}
         repo_sources: dict[str, set[str]] = {}
         issues_by_repo: dict[str, list[IssueCandidate]] = {}
         seen_issue_keys: set[tuple[str, int]] = set()
         discovered_total = 0
+        deduped_total = 0
+        hidden_by_feedback = 0
 
         def canonical(full_name: str) -> str:
             return canonical_names.setdefault(full_name.lower(), full_name)
@@ -342,13 +413,54 @@ class Pipeline:
         def add_source(full_name: str, source: str) -> None:
             repo_sources.setdefault(full_name, set()).add(source)
 
+        def add_issue(full_name: str, issue: IssueCandidate, source: str) -> bool:
+            """Add a discovered issue after deterministic dedupe + feedback exclusion."""
+            nonlocal deduped_total, hidden_by_feedback
+            name = canonical(full_name or issue.repo_full_name)
+            if not name:
+                return False
+            key = (name.lower(), issue.number)
+            if key in seen_issue_keys:
+                deduped_total += 1
+                return False
+            seen_issue_keys.add(key)
+            if repo_identity(name) in hidden_repos or issue_identity(name, issue.number, issue.url) in hidden_issues:
+                hidden_by_feedback += 1
+                return False
+            issues_by_repo.setdefault(name, []).append(issue)
+            add_source(name, source)
+            return True
+
+        def _supports_kwarg(fn: Any, name: str) -> bool:
+            try:
+                params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                return False
+            return name in params or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+            )
+
+        async def _search_repo_query(query: str) -> list[RepoMeta]:
+            async with search_sem:
+                fn = self.github.search_repositories
+                if _supports_kwarg(fn, "pages"):
+                    return await fn(query, per_page=repo_per_page, pages=search_pages)
+                return await fn(query, per_page=repo_per_page)
+
+        async def _search_issue_query(query: str) -> list[IssueCandidate]:
+            async with search_sem:
+                fn = self.github.search_issues
+                if _supports_kwarg(fn, "pages"):
+                    return await fn(query, per_page=per_page, pages=search_pages)
+                return await fn(query, per_page=per_page)
+
         repo_search_results, search_results = await asyncio.gather(
             asyncio.gather(
-                *(self.github.search_repositories(q, per_page=repo_per_page) for q in repo_queries),
+                *(_search_repo_query(q) for q in repo_queries),
                 return_exceptions=True,
             ),
             asyncio.gather(
-                *(self.github.search_issues(q, per_page=per_page) for q in github_queries),
+                *(_search_issue_query(q) for q in github_queries),
                 return_exceptions=True,
             ),
         )
@@ -362,6 +474,8 @@ class Pipeline:
                     add_warning(f"A GitHub repository search failed: {result}")
                 continue
             for repo in result:
+                if repo_identity(repo.full_name) in hidden_repos:
+                    continue
                 name = canonical(repo.full_name)
                 repo_candidates[name] = repo
                 add_source(name, "repo_search")
@@ -377,13 +491,7 @@ class Pipeline:
             for issue in result:
                 if not issue.repo_full_name:
                     continue
-                name = canonical(issue.repo_full_name)
-                key = (name.lower(), issue.number)
-                if key in seen_issue_keys:
-                    continue
-                seen_issue_keys.add(key)
-                issues_by_repo.setdefault(name, []).append(issue)
-                add_source(name, "issue_search")
+                add_issue(issue.repo_full_name, issue, "issue_search")
         await send(
             "stage_progress",
             "discovery",
@@ -394,6 +502,8 @@ class Pipeline:
                 "repos": len(issues_by_repo),
                 "repo_candidates": len(repo_candidates),
                 "repo_search_errors": repo_search_errors,
+                "deduped": deduped_total,
+                "hidden_by_feedback": hidden_by_feedback,
             },
         )
 
@@ -453,20 +563,14 @@ class Pipeline:
                     else:
                         add_warning(f"Could not read beginner issues for {repo.full_name}: {result}")
                     continue
-                name = canonical(repo.full_name)
                 added = 0
+                discovered_total += len(result)
                 for issue in result:
-                    key = (name.lower(), issue.number)
-                    if key in seen_issue_keys:
-                        continue
-                    seen_issue_keys.add(key)
-                    issues_by_repo.setdefault(name, []).append(issue)
-                    added += 1
+                    if add_issue(repo.full_name, issue, "repo_search"):
+                        added += 1
                 if added:
                     repo_first_repos += 1
                     repo_first_issues += added
-                    discovered_total += added
-                    add_source(name, "repo_search")
             await send(
                 "stage_progress",
                 "discovery",
@@ -484,7 +588,11 @@ class Pipeline:
                 add_warning(f"Web discovery failed: {exc}")
                 web_repos = []
             known_lower = {name.lower() for name in issues_by_repo}
-            new_web_repos = [name for name in web_repos if name.lower() not in known_lower]
+            new_web_repos = [
+                name
+                for name in web_repos
+                if name.lower() not in known_lower and repo_identity(name) not in hidden_repos
+            ]
             web_slots = max(1, settings.max_repos_per_scan // 2)
             new_web_repos = new_web_repos[:web_slots]
             if new_web_repos:
@@ -509,13 +617,13 @@ class Pipeline:
                         add_warning(f"Web-discovered repo {full_name} skipped: {result}")
                         continue
                     if result:
-                        name = canonical(full_name)
-                        issues_by_repo[name] = result
+                        added_here = 0
                         for item in result:
-                            seen_issue_keys.add((name.lower(), item.number))
-                        add_source(name, "web")
+                            if add_issue(full_name, item, "web"):
+                                added_here += 1
                         discovered_total += len(result)
-                        added_web += 1
+                        if added_here:
+                            added_web += 1
                 await send(
                     "stage_progress",
                     "discovery",
@@ -902,6 +1010,7 @@ class Pipeline:
         repo_fit_scores: dict[str, int] = {}
         repo_whys: dict[str, str] = {}
         repo_scoring_fallbacks = 0
+        deterministic_repos = 0
         if repo_groups:
             await send(
                 "stage_started",
@@ -911,46 +1020,84 @@ class Pipeline:
             repo_total = len(repo_groups)
             repo_progress = {"n": 0}
 
-            async def score_repo_one(full_name: str, group: list[_Candidate]) -> tuple[str, RepoScore | Exception]:
+            async def score_repo_one(
+                full_name: str, group: list[_Candidate]
+            ) -> tuple[str, RepoScore | None, str | None]:
+                nonlocal ai_successes
                 ctx = contexts[full_name]
                 starter = [c.issue for c in group[:3]]
                 try:
-                    result = await self.llm.score_repo(
-                        profile,
-                        ctx.repo,
-                        ctx.signals,
-                        starter,
-                        readme_excerpt=truncate(ctx.readme_text, 1400),
-                        contributing_excerpt=ctx.contributing_excerpt or "",
+                    result = await call_ai(
+                        self.llm.score_repo(
+                            profile,
+                            ctx.repo,
+                            ctx.signals,
+                            starter,
+                            readme_excerpt=truncate(ctx.readme_text, 1400),
+                            contributing_excerpt=ctx.contributing_excerpt or "",
+                        )
                     )
-                except LLMError as exc:
-                    return full_name, exc
-                return full_name, result
+                except Exception as exc:  # noqa: BLE001 - deterministic fallback
+                    mark_ai_failure(f"repo scoring {full_name}: {describe_error(exc)}")
+                    return full_name, None, describe_error(exc)
+                ai_successes += 1
+                return full_name, result, None
 
             repo_results = await asyncio.gather(*(score_repo_one(name, group) for name, group in repo_groups.items()))
+            all_repo_scores_failed = bool(repo_results) and all(
+                result is None for _name, result, _error in repo_results
+            )
             fallback_messages: list[str] = []
-            for full_name, result in repo_results:
+            for full_name, result, error_text in repo_results:
                 ctx = contexts[full_name]
                 signals = ctx.signals
-                fallback = isinstance(result, Exception)
+                fallback = result is None
+                deterministic_repo = False
                 if fallback:
                     repo_scoring_fallbacks += 1
-                    fallback_messages.append(str(result))
-                    base = fallback_repo_fit_score()
+                    failure_text = error_text or "repo score unavailable"
+                    fallback_messages.append(failure_text)
                     why = fallback_why_contribute(ctx.repo, signals, profile)
+                    if all_repo_scores_failed:
+                        # Fully offline / failing AI: use the pure deterministic
+                        # repo score from pushed_at, PR speed, outside merge
+                        # rate, and PR queue signals.
+                        base = deterministic_repo_fit_score(
+                            ctx.repo,
+                            signals,
+                            profile,
+                            now=now,
+                            max_open_prs=settings.max_open_prs_per_repo,
+                        )
+                        adjustment = 0
+                        final = base
+                        deterministic_repo = True
+                        deterministic_repos += 1
+                    else:
+                        base = fallback_repo_fit_score()
+                        adjustment = repo_signal_adjustment(
+                            stars=ctx.repo.stars,
+                            speed=signals.maintainer_speed,
+                            friendliness=signals.first_time_friendliness,
+                            commits_last_30d=signals.commits_last_30d,
+                            open_prs=signals.open_prs,
+                            has_contributing=signals.has_contributing,
+                            max_open_prs=settings.max_open_prs_per_repo,
+                        )
+                        final = max(0, min(100, base + adjustment))
                 else:
                     base = result.repo_fit_score
                     why = result.why_contribute
-                adjustment = repo_signal_adjustment(
-                    stars=ctx.repo.stars,
-                    speed=signals.maintainer_speed,
-                    friendliness=signals.first_time_friendliness,
-                    commits_last_30d=signals.commits_last_30d,
-                    open_prs=signals.open_prs,
-                    has_contributing=signals.has_contributing,
-                    max_open_prs=settings.max_open_prs_per_repo,
-                )
-                final = max(0, min(100, base + adjustment))
+                    adjustment = repo_signal_adjustment(
+                        stars=ctx.repo.stars,
+                        speed=signals.maintainer_speed,
+                        friendliness=signals.first_time_friendliness,
+                        commits_last_30d=signals.commits_last_30d,
+                        open_prs=signals.open_prs,
+                        has_contributing=signals.has_contributing,
+                        max_open_prs=settings.max_open_prs_per_repo,
+                    )
+                    final = max(0, min(100, base + adjustment))
                 repo_fit_scores[full_name] = final
                 repo_whys[full_name] = why
                 repo_progress["n"] += 1
@@ -971,6 +1118,7 @@ class Pipeline:
                         "commits_last_30d": signals.commits_last_30d,
                         "open_prs": signals.open_prs,
                         "fallback": fallback,
+                        "deterministic": deterministic_repo,
                         "scored": repo_progress["n"],
                         "total": repo_total,
                     },
@@ -983,23 +1131,63 @@ class Pipeline:
         elif not candidates:
             await send("stage_progress", "repo_scoring", "No repositories survived the filters, so nothing to score.")
 
-        # ---------------- Stage 5: AI issue ranking ----------------
+        # ---------------- Stage 5: issue ranking (AI + deterministic fallback) ----------------
         scored: list[RankedIssue] = []
         scoring_failures = 0
+        deterministic_issues = 0
+        preference_adjusted = 0
+        exploration_picks = 0
         scored_counter = {"n": 0}
         failure_messages: list[str] = []
         if candidates:
             await send("stage_started", "scoring", f"Scoring {len(candidates)} issues one by one with {self.llm.model}…")
 
-            async def score_one(candidate: _Candidate) -> RankedIssue | Exception:
+            async def score_one(candidate: _Candidate) -> tuple[RankedIssue, str | None]:
+                nonlocal ai_successes, scoring_failures, deterministic_issues
+                nonlocal preference_adjusted, exploration_picks
+                ctx = contexts.get(candidate.repo.full_name)
+                signals = ctx.signals if ctx else RepoSignals()
+                failure_text: str | None = None
+                deterministic = False
                 try:
-                    triage = await self.llm.triage(profile, candidate.issue, candidate.repo)
-                except LLMError as exc:
-                    return exc
+                    triage = await call_ai(self.llm.triage(profile, candidate.issue, candidate.repo))
+                    ai_successes += 1
+                except Exception as exc:  # noqa: BLE001 - deterministic fallback on any AI failure
+                    failure_text = describe_error(exc)
+                    scoring_failures += 1
+                    deterministic_issues += 1
+                    deterministic = True
+                    mark_ai_failure(
+                        f"issue scoring {candidate.repo.full_name}#{candidate.issue.number}: {describe_error(exc)}"
+                    )
+                    triage = deterministic_triage(
+                        candidate.issue,
+                        candidate.repo,
+                        signals,
+                        profile,
+                        now=now,
+                        max_open_prs=settings.max_open_prs_per_repo,
+                    )
+                base_score = triage.fit_score
+                key = issue_identity(
+                    candidate.repo.full_name, candidate.issue.number, candidate.issue.url
+                )
+                tags = extract_candidate_tags(candidate.issue, candidate.repo, triage.skills_needed)
+                adjustment = apply_preference_weighting(
+                    base_score, key=key, tags=tags, weights=preference_weights
+                )
+                if adjustment.delta:
+                    preference_adjusted += 1
+                if adjustment.exploration:
+                    exploration_picks += 1
                 ranked = RankedIssue(
                     issue=candidate.issue,
                     repo=candidate.repo,
-                    fit_score=triage.fit_score,
+                    fit_score=adjustment.score,
+                    base_score=base_score,
+                    preference_delta=adjustment.delta,
+                    exploration=adjustment.exploration,
+                    deterministic=deterministic,
                     summary=triage.summary,
                     skills_needed=triage.skills_needed,
                     estimated_effort=triage.estimated_effort,
@@ -1020,6 +1208,10 @@ class Pipeline:
                         "title": candidate.issue.title,
                         "url": candidate.issue.url,
                         "fit_score": ranked.fit_score,
+                        "base_score": base_score,
+                        "preference_delta": adjustment.delta,
+                        "exploration": adjustment.exploration,
+                        "deterministic": deterministic,
                         "estimated_effort": ranked.estimated_effort,
                         "summary": ranked.summary,
                         "skills_needed": ranked.skills_needed,
@@ -1027,23 +1219,18 @@ class Pipeline:
                         "total": len(candidates),
                     },
                 )
-                return ranked
+                return ranked, failure_text
 
             score_results = await asyncio.gather(*(score_one(c) for c in candidates))
-            for result in score_results:
-                if isinstance(result, Exception):
-                    scoring_failures += 1
-                    failure_messages.append(str(result))
-                else:
-                    scored.append(result)
-            if not scored:
-                raise PipelineError(
-                    f"LLM scoring failed for all {len(candidates)} candidate issue(s). Last error: {failure_messages[-1] if failure_messages else 'unknown'}"
-                )
+            for ranked, failure_text in score_results:
+                scored.append(ranked)
+                if failure_text:
+                    failure_messages.append(failure_text)
             if scoring_failures:
                 unique_failures = list(dict.fromkeys(failure_messages))
                 add_warning(
-                    f"{scoring_failures} of {len(candidates)} issue(s) could not be scored and were skipped: {unique_failures[0]}"
+                    f"{scoring_failures} of {len(candidates)} issue(s) could not be scored; "
+                    f"used deterministic fallback: {unique_failures[0]}"
                 )
         else:
             await send("stage_progress", "scoring", "No issues passed the health filters, so nothing to score.")
@@ -1065,6 +1252,7 @@ class Pipeline:
             await send("stage_started", "game_plans", f"Writing PR game plans for the top {len(top_picks)} issue(s)…")
 
             async def plan_one(ranked: RankedIssue) -> None:
+                nonlocal ai_successes
                 repo = ranked.repo
                 ctx = contexts.get(repo.full_name)
                 tree: list[str] = []
@@ -1078,18 +1266,38 @@ class Pipeline:
                 if ctx and ctx.readme_text:
                     docs_snippets["README"] = truncate(ctx.readme_text, 2500)
                 contributing_path = ctx.contributing_path if ctx else None
+                excerpt = ctx.contributing_excerpt if ctx else None
                 if contributing_path:
                     try:
                         text = await self.github.get_file_text(repo.full_name, contributing_path)
                         if text:
                             docs_snippets[contributing_path] = truncate(text, 2500)
+                            excerpt = excerpt or docs_snippets[contributing_path]
                     except GitHubError as exc:
                         add_warning(f"Could not load {contributing_path} for {repo.full_name}: {exc}")
                 try:
-                    plan = await self.llm.game_plan(profile, ranked.issue, repo, tree, contributing_path, docs_snippets)
-                except LLMError as exc:
-                    add_warning(f"Game plan failed for {repo.full_name}#{ranked.issue.number}: {exc}")
-                    return
+                    plan = await call_ai(
+                        self.llm.game_plan(profile, ranked.issue, repo, tree, contributing_path, docs_snippets)
+                    )
+                    ai_successes += 1
+                except Exception as exc:  # noqa: BLE001 - deterministic game plan fallback
+                    mark_ai_failure(f"game plan {repo.full_name}#{ranked.issue.number}: {describe_error(exc)}")
+                    add_warning(
+                        f"Game plan for {repo.full_name}#{ranked.issue.number} fell back to deterministic steps: {describe_error(exc)}"
+                    )
+                    try:
+                        plan = deterministic_game_plan(
+                            ranked.issue,
+                            repo,
+                            tree,
+                            contributing_path=contributing_path,
+                            contributing_excerpt=excerpt,
+                        )
+                    except Exception as fallback_exc:  # noqa: BLE001 - plan is non-fatal
+                        add_warning(
+                            f"Game plan failed for {repo.full_name}#{ranked.issue.number}: {fallback_exc}"
+                        )
+                        return
                 ranked.game_plan = plan
                 await send(
                     "stage_progress",
@@ -1172,16 +1380,38 @@ class Pipeline:
             )
         )
 
+        if not ai_failures:
+            mode = "ai"
+            mode_reason: str | None = None
+        else:
+            first_failure = ai_failures[0][:240]
+            if ai_successes == 0:
+                mode = "deterministic"
+                mode_reason = (
+                    f"AI unavailable for {len(ai_failures)} step(s); "
+                    f"using GitHub-API-only deterministic pipeline ({first_failure})"
+                )
+            else:
+                mode = "hybrid"
+                mode_reason = (
+                    f"{len(ai_failures)} AI call(s) fell back to deterministic mode ({first_failure})"
+                )
         stats = ScanStats(
             discovered_issues=discovered_total,
+            deduped_issues=deduped_total,
+            hidden_by_feedback=hidden_by_feedback,
             unique_repos=unique_repos_count,
             web_repos_found=len(web_repos),
             issues_checked=issues_checked,
             issues_passed_filters=issues_passed_filters,
             issues_scored=len(scored),
             scoring_failures=scoring_failures,
+            deterministic_issues=deterministic_issues,
             repos_scored=len(repo_fit_scores),
             repo_scoring_fallbacks=repo_scoring_fallbacks,
+            deterministic_repos=deterministic_repos,
+            preference_adjusted=preference_adjusted,
+            exploration_picks=exploration_picks,
             llm_calls=self.llm.calls - llm_calls_start,
             rejection_counts=dict(rejection_counts),
             duration_seconds=round(time.perf_counter() - start, 2),
@@ -1189,6 +1419,8 @@ class Pipeline:
         return ScanResult(
             scan_id=scan_id,
             profile=profile,
+            mode=mode,
+            mode_reason=mode_reason,
             repos=repos_ranked,
             top_repos=top_repos,
             top_picks=top_picks,

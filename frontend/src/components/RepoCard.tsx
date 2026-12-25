@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { feedbackStateLabel, issueFeedbackKey, repoFeedbackKey } from "../lib/feedback";
 import {
   buildRepoContextPrompt,
   copyToClipboard,
@@ -8,8 +9,9 @@ import {
   speedDescription,
   timeAgo,
 } from "../lib/format";
-import type { RankedIssue, TopRepo } from "../types";
+import type { FeedbackState, IssueFeedback, RankedIssue, RepoMeta, TopRepo } from "../types";
 import BookmarkButton from "./BookmarkButton";
+import FeedbackActions from "./FeedbackActions";
 
 function friendlinessClass(rate: number | null): string {
   if (rate == null) return "neutral";
@@ -40,9 +42,26 @@ interface Props {
   isBookmarked: (url: string) => boolean;
   onToggleBookmark: (issue: RankedIssue) => void;
   bookmarkBusyUrl: string | null;
+  feedbackByKey: Map<string, IssueFeedback>;
+  feedbackBusyKey: string | null;
+  onSetFeedback: (issue: RankedIssue, state: FeedbackState) => void;
+  onRemoveFeedback: (feedback: IssueFeedback) => void;
+  onSetRepoFeedback: (repo: RepoMeta, state: FeedbackState) => void;
 }
 
-export default function RepoCard({ repo, onViewIssues, onOpen, isBookmarked, onToggleBookmark, bookmarkBusyUrl }: Props) {
+export default function RepoCard({
+  repo,
+  onViewIssues,
+  onOpen,
+  isBookmarked,
+  onToggleBookmark,
+  bookmarkBusyUrl,
+  feedbackByKey,
+  feedbackBusyKey,
+  onSetFeedback,
+  onRemoveFeedback,
+  onSetRepoFeedback,
+}: Props) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -92,6 +111,22 @@ export default function RepoCard({ repo, onViewIssues, onOpen, isBookmarked, onT
   const remainingStarterIssues = Math.max(0, repo.open_beginner_issues_count - starterIssues.length);
   const metaLine = [repo.language, `${formatCompact(repo.stars)} stars`, repo.license || "no license"].join(" · ");
   const description = repo.description || repo.why_contribute;
+  const repoFeedback = feedbackByKey.get(repoFeedbackKey(repo.full_name));
+  const repoBusy = feedbackBusyKey === repoFeedbackKey(repo.full_name);
+  const repoSnapshot: RepoMeta = starterIssues[0]?.repo ?? {
+    full_name: repo.full_name,
+    html_url: repo.html_url,
+    description: repo.description,
+    stars: repo.stars,
+    forks: repo.forks,
+    open_issues: repo.open_beginner_issues_count,
+    language: repo.language,
+    topics: repo.topics,
+    pushed_at: repo.last_pushed_at,
+    license: repo.license,
+    default_branch: repo.default_branch,
+    archived: false,
+  };
 
   return (
     <div className={`repo-entry ${expanded ? "expanded" : ""}`}>
@@ -110,6 +145,55 @@ export default function RepoCard({ repo, onViewIssues, onOpen, isBookmarked, onT
                 {repo.full_name}
               </a>
             </h3>
+            {repoFeedback && (
+              <span className={`tag ${repoFeedback.state === "done" ? "ok" : "peach"}`}>Repo {feedbackStateLabel(repoFeedback.state)}</span>
+            )}
+          </div>
+          <div className="repo-feedback-row">
+            {repoFeedback ? (
+              <>
+                <span className="small">Future scans will skip this repository and its issues.</span>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  disabled={repoBusy}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onRemoveFeedback(repoFeedback);
+                  }}
+                >
+                  {repoBusy ? "Undoing…" : "Undo repo decision"}
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="small">Exclude repo from future scans:</span>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  disabled={repoBusy}
+                  title="Mark this repository as done — hide it and its issues from future scan results"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onSetRepoFeedback(repoSnapshot, "done");
+                  }}
+                >
+                  Done with repo
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  disabled={repoBusy}
+                  title="Not interested in this repository — hide it and its issues from future scan results"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onSetRepoFeedback(repoSnapshot, "not_interested");
+                  }}
+                >
+                  Not interested in repo
+                </button>
+              </>
+            )}
           </div>
           <div className="meta">{metaLine}</div>
           {description && <div className="desc">{description}</div>}
@@ -198,6 +282,7 @@ export default function RepoCard({ repo, onViewIssues, onOpen, isBookmarked, onT
                 {starterIssues.map((ranked) => {
                   const { issue } = ranked;
                   const saved = isBookmarked(issue.url);
+                  const feedbackKey = issueFeedbackKey(ranked);
                   return (
                     <li key={issue.number} className="issue-row">
                       <div className="mini-score" title={`Fit score ${ranked.fit_score}/100`}>
@@ -222,9 +307,35 @@ export default function RepoCard({ repo, onViewIssues, onOpen, isBookmarked, onT
                               {ranked.red_flags.length} red flag{ranked.red_flags.length === 1 ? "" : "s"}
                             </span>
                           )}
+                          {(ranked.preference_delta || 0) !== 0 && (
+                            <span
+                              className={`pill pref ${(ranked.preference_delta || 0) > 0 ? "up" : "down"}`}
+                              title={`Soft preference nudge from your feedback history (${(ranked.preference_delta || 0) > 0 ? "+" : ""}${ranked.preference_delta})`}
+                            >
+                              {(ranked.preference_delta || 0) > 0 ? "+" : ""}
+                              {ranked.preference_delta} pref
+                            </span>
+                          )}
+                          {ranked.exploration && (
+                            <span className="pill explore" title="Exploration pick: preference weighting is skipped to keep fresh ideas in the feed">
+                              Explore
+                            </span>
+                          )}
+                          {ranked.deterministic && (
+                            <span className="pill det" title="Scored deterministically from GitHub signals without the AI model">
+                              Deterministic score
+                            </span>
+                          )}
                           {issue.comments_count > 0 && <span className="issue-comment-count">{issue.comments_count} comments</span>}
                           {issue.updated_at && <span className="issue-comment-count">updated {timeAgo(issue.updated_at)}</span>}
                         </div>
+                        <FeedbackActions
+                          ranked={ranked}
+                          feedback={feedbackByKey.get(feedbackKey)}
+                          busy={feedbackBusyKey === feedbackKey}
+                          onSetFeedback={onSetFeedback}
+                          onRemoveFeedback={onRemoveFeedback}
+                        />
                       </div>
                       <div className="issue-actions">
                         <button type="button" className="btn ghost sm" onClick={() => onOpen(ranked)}>

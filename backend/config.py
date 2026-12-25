@@ -74,6 +74,11 @@ class Settings(BaseSettings):
     max_issues_per_scan: int = 40
     max_issues_per_repo: int = 5
     max_queries: int = 5
+    # Wider discovery: larger search pages, pagination, and bounded search
+    # concurrency (kept low so the GitHub search rate limit is respected).
+    search_per_page: int = 100
+    search_pages: int = 2
+    search_concurrency: int = 3
     max_game_plans: int = 3
     game_plan_tree_entries: int = 120
     issue_body_limit: int = 4000

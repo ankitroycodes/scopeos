@@ -67,6 +67,10 @@ export interface RankedIssue {
   issue: IssueCandidate;
   repo: RepoMeta;
   fit_score: number;
+  base_score?: number | null;
+  preference_delta?: number;
+  exploration?: boolean;
+  deterministic?: boolean;
   summary: string;
   skills_needed: string[];
   estimated_effort: Effort;
@@ -111,14 +115,20 @@ export interface TopRepo {
 
 export interface ScanStats {
   discovered_issues: number;
+  deduped_issues?: number;
+  hidden_by_feedback?: number;
   unique_repos: number;
   web_repos_found: number;
   issues_checked: number;
   issues_passed_filters: number;
   issues_scored: number;
   scoring_failures: number;
+  deterministic_issues?: number;
   repos_scored: number;
   repo_scoring_fallbacks: number;
+  deterministic_repos?: number;
+  preference_adjusted?: number;
+  exploration_picks?: number;
   llm_calls: number;
   rejection_counts: Record<string, number>;
   duration_seconds: number;
@@ -146,10 +156,14 @@ export interface LLMTrace {
   timestamp?: string;
 }
 
+export type ScanMode = "ai" | "hybrid" | "deterministic";
+
 export interface ScanResult {
   scan_id: string;
   created_at: string;
   profile: Profile;
+  mode?: ScanMode;
+  mode_reason?: string | null;
   repos: RankedRepo[];
   top_repos: TopRepo[];
   top_picks: RankedIssue[];
@@ -158,6 +172,31 @@ export interface ScanResult {
   stats: ScanStats;
   warnings: string[];
   trace: LLMTrace[];
+}
+
+export type FeedbackState = "done" | "not_interested";
+export type FeedbackTarget = "issue" | "repo";
+
+export interface IssueFeedback {
+  id: string;
+  target_type: FeedbackTarget;
+  state: FeedbackState;
+  key: string;
+  repo_full_name: string;
+  issue_number: number | null;
+  issue_url: string | null;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  issue: RankedIssue | null;
+  repo: RepoMeta | null;
+}
+
+export interface FeedbackRequest {
+  state: FeedbackState;
+  target_type?: FeedbackTarget;
+  issue?: RankedIssue;
+  repo?: RepoMeta;
 }
 
 export type ScanEventType =

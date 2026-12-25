@@ -191,37 +191,62 @@ def fallback_query_plan(
         repo_queries.append(f'"{keyword}" good-first-issues:>0')
     repo_queries = list(dict.fromkeys(repo_queries))[:max_repo_queries]
 
-    base_queries: list[str] = []
-    for qualifier in qualifiers[:3]:
-        base_queries.append(f'is:issue is:open label:"good first issue" no:assignee {qualifier} updated:>{updated_since}')
-    for keyword in keywords[:2]:
-        base_queries.append(f'is:issue is:open label:"good first issue" no:assignee "{keyword}" updated:>{updated_since}')
-    if qualifiers:
-        base_queries.append(f'is:issue is:open label:"help wanted" no:assignee {qualifiers[0]} updated:>{updated_since}')
-    if keywords:
-        base_queries.append(f'is:issue is:open label:"help wanted" no:assignee "{keywords[0]}" updated:>{updated_since}')
-    base_queries.append(f'is:issue is:open label:"good first issue" no:assignee updated:>{updated_since}')
+    updated_clause = f"updated:>{updated_since}"
 
-    niche_queries: list[str] = []
+    def issue_query(label: str, extra: str = "") -> str:
+        parts = ["is:issue", "is:open", f'label:"{label}"', "no:assignee"]
+        if extra:
+            parts.append(extra)
+        parts.append(updated_clause)
+        return " ".join(parts)
+
+    # Build a wider, complementary query mix: niche/topic combos first, then
+    # language variants, then help-wanted/testing/CLI slices.  The slice keeps
+    # the deterministic plan broad even with the small default query budget.
+    candidate_queries: list[str] = []
     if has_focus:
         primary = terms.keywords[0] if terms.keywords else terms.topics[0]
-        if qualifiers:
-            niche_queries.append(
-                f'is:issue is:open label:"good first issue" no:assignee {qualifiers[0]} "{primary}" updated:>{updated_since}'
-            )
-        niche_queries.append(
-            f'is:issue is:open label:"good first issue" no:assignee "{primary}" updated:>{updated_since}'
+        secondary = (
+            terms.keywords[1]
+            if len(terms.keywords) > 1
+            else (terms.topics[1] if len(terms.topics) > 1 else primary)
         )
-        secondary = terms.keywords[1] if len(terms.keywords) > 1 else terms.keywords[0]
+        if qualifiers:
+            candidate_queries.append(issue_query("good first issue", f'{qualifiers[0]} "{primary}"'))
+        candidate_queries.append(issue_query("good first issue", f'"{primary}"'))
         if secondary and secondary != primary:
-            niche_queries.append(
-                f'is:issue is:open label:"help wanted" no:assignee "{secondary}" updated:>{updated_since}'
-            )
+            candidate_queries.append(issue_query("help wanted", f'"{secondary}"'))
         elif qualifiers:
-            niche_queries.append(
-                f'is:issue is:open label:"help wanted" no:assignee {qualifiers[0]} "{primary}" updated:>{updated_since}'
-            )
-    queries = list(dict.fromkeys(niche_queries + base_queries))[:max_queries]
+            candidate_queries.append(issue_query("help wanted", f'{qualifiers[0]} "{primary}"'))
+        else:
+            candidate_queries.append(issue_query("help wanted", f'"{primary}"'))
+
+    for qualifier in qualifiers[:3]:
+        candidate_queries.append(issue_query("good first issue", qualifier))
+    for keyword in keywords[:2]:
+        candidate_queries.append(issue_query("good first issue", f'"{keyword}"'))
+
+    if qualifiers:
+        candidate_queries.append(issue_query("help wanted", f'{qualifiers[0]} "testing"'))
+        candidate_queries.append(issue_query("help wanted", f'{qualifiers[0]} "cli"'))
+        candidate_queries.append(issue_query("help wanted", qualifiers[0]))
+    elif keywords:
+        candidate_queries.append(issue_query("help wanted", f'"{keywords[0]}" "testing"'))
+        candidate_queries.append(issue_query("help wanted", f'"{keywords[0]}" "cli"'))
+        candidate_queries.append(issue_query("help wanted", f'"{keywords[0]}"'))
+    else:
+        candidate_queries.append(issue_query("good first issue", '"testing"'))
+        candidate_queries.append(issue_query("help wanted", '"cli"'))
+
+    candidate_queries.extend(
+        [
+            issue_query("good first issue", '"testing"'),
+            issue_query("help wanted", '"cli"'),
+            issue_query("good first issue"),
+            issue_query("help wanted"),
+        ]
+    )
+    queries = list(dict.fromkeys(candidate_queries))[:max_queries]
 
     focus = skills[0] if skills else "open source"
     if profile.niche:
@@ -270,7 +295,8 @@ def build_query_messages(profile: Profile, *, now: datetime | None = None) -> li
         "- When a niche/domain is present, make at least one github_query combine the top language with a niche "
         "keyword and at least one use a niche keyword without a language qualifier\n"
         "- Do NOT use repo:, user:, or org: qualifiers\n"
-        "- Vary queries across the user's skills/niche and across both labels\n\n"
+        "- Vary queries across the user's skills/niche and across both labels; add complementary slices "
+        "such as testing or cli keywords when they fit the contributor's stack\n\n"
         "Rules for web_queries (2 to 3 strings):\n"
         "- Plain web search queries that would surface newer or underrated open-source projects on GitHub\n"
         "  matching the user's stack and niche, e.g. incl. site:github.com or 'good first issue'\n\n"

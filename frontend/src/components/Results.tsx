@@ -1,8 +1,10 @@
 import { useMemo, type KeyboardEvent } from "react";
+import { issueFeedbackKey } from "../lib/feedback";
 import { reasonLabel } from "../lib/format";
-import type { RankedIssue, ScanResult } from "../types";
+import type { FeedbackState, IssueFeedback, RankedIssue, RepoMeta, ScanResult } from "../types";
 import AITraceViewer from "./AITraceViewer";
 import BookmarkButton from "./BookmarkButton";
+import FeedbackActions from "./FeedbackActions";
 import RepoCard from "./RepoCard";
 import TopBar from "./TopBar";
 
@@ -19,6 +21,11 @@ interface Props {
   isBookmarked: (url: string) => boolean;
   onToggleBookmark: (issue: RankedIssue) => void;
   bookmarkBusyUrl: string | null;
+  feedbackByKey: Map<string, IssueFeedback>;
+  feedbackBusyKey: string | null;
+  onSetFeedback: (issue: RankedIssue, state: FeedbackState) => void;
+  onRemoveFeedback: (feedback: IssueFeedback) => void;
+  onSetRepoFeedback: (repo: RepoMeta, state: FeedbackState) => void;
 }
 
 export default function Results({
@@ -32,6 +39,11 @@ export default function Results({
   isBookmarked,
   onToggleBookmark,
   bookmarkBusyUrl,
+  feedbackByKey,
+  feedbackBusyKey,
+  onSetFeedback,
+  onRemoveFeedback,
+  onSetRepoFeedback,
 }: Props) {
   const { stats, profile } = result;
 
@@ -59,6 +71,12 @@ export default function Results({
   }, [result.warnings, fallbacks]);
 
   const rejections = Object.entries(stats.rejection_counts).sort((a, b) => b[1] - a[1]);
+  const insights: string[] = [];
+  if ((stats.hidden_by_feedback || 0) > 0) insights.push(`${stats.hidden_by_feedback} hidden by prior feedback`);
+  if ((stats.deduped_issues || 0) > 0) insights.push(`${stats.deduped_issues} duplicate issue${stats.deduped_issues === 1 ? "" : "s"} deduped`);
+  if ((stats.deterministic_issues || 0) > 0) insights.push(`${stats.deterministic_issues} deterministic fallback score${stats.deterministic_issues === 1 ? "" : "s"}`);
+  if ((stats.preference_adjusted || 0) > 0) insights.push(`${stats.preference_adjusted} soft preference adjustment${stats.preference_adjusted === 1 ? "" : "s"}`);
+  if ((stats.exploration_picks || 0) > 0) insights.push(`${stats.exploration_picks} exploration pick${stats.exploration_picks === 1 ? "" : "s"}`);
   const visibleRepos = repoFilter ? result.top_repos.filter((repo) => repo.full_name === repoFilter) : result.top_repos;
   const visibleIssues = repoFilter ? allIssues.filter((ranked) => ranked.repo.full_name === repoFilter) : allIssues;
 
@@ -121,6 +139,21 @@ export default function Results({
           </button>
         </div>
 
+      {result.mode === "deterministic" && (
+        <div className="mode-row">
+          <span className="mode-badge deterministic" title={result.mode_reason || "The AI model was unavailable; results come from the deterministic GitHub-API-only pipeline."}>
+            Deterministic mode — AI offline
+          </span>
+        </div>
+      )}
+      {result.mode === "hybrid" && (
+        <div className="mode-row">
+          <span className="mode-badge hybrid" title={result.mode_reason || "Some AI calls failed and fell back to deterministic scoring."}>
+            Hybrid mode — AI fallback
+          </span>
+        </div>
+      )}
+
       <div className="row tag-row profile-tags">
         {profile.handle && (
           <span className="tag ok" title="GitHub handle">
@@ -172,6 +205,7 @@ export default function Results({
           <span>Scan warnings</span>
         </div>
       </section>
+      {insights.length > 0 && <div className="small scan-insights">{insights.join(" · ")}</div>}
 
       {warnings.length > 0 && (
         <div className="warnbar">
@@ -295,6 +329,11 @@ export default function Results({
                   isBookmarked={isBookmarked}
                   onToggleBookmark={onToggleBookmark}
                   bookmarkBusyUrl={bookmarkBusyUrl}
+                  feedbackByKey={feedbackByKey}
+                  feedbackBusyKey={feedbackBusyKey}
+                  onSetFeedback={onSetFeedback}
+                  onRemoveFeedback={onRemoveFeedback}
+                  onSetRepoFeedback={onSetRepoFeedback}
                 />
               ))}
             </div>
@@ -317,6 +356,7 @@ export default function Results({
             {visibleIssues.map((ranked) => {
               const { issue, repo } = ranked;
               const saved = isBookmarked(issue.url);
+              const feedbackKey = issueFeedbackKey(ranked);
               return (
                 <article
                   key={`${repo.full_name}#${issue.number}`}
@@ -348,7 +388,33 @@ export default function Results({
                           {ranked.red_flags.length} red flag{ranked.red_flags.length === 1 ? "" : "s"}
                         </span>
                       )}
+                      {(ranked.preference_delta || 0) !== 0 && (
+                        <span
+                          className={`pill pref ${(ranked.preference_delta || 0) > 0 ? "up" : "down"}`}
+                          title={`Soft preference nudge from your feedback history (${(ranked.preference_delta || 0) > 0 ? "+" : ""}${ranked.preference_delta})`}
+                        >
+                          {(ranked.preference_delta || 0) > 0 ? "+" : ""}
+                          {ranked.preference_delta} pref
+                        </span>
+                      )}
+                      {ranked.exploration && (
+                        <span className="pill explore" title="Exploration pick: preference weighting is skipped to keep fresh ideas in the feed">
+                          Explore
+                        </span>
+                      )}
+                      {ranked.deterministic && (
+                        <span className="pill det" title="Scored deterministically from GitHub signals without the AI model">
+                          Deterministic score
+                        </span>
+                      )}
                     </div>
+                    <FeedbackActions
+                      ranked={ranked}
+                      feedback={feedbackByKey.get(feedbackKey)}
+                      busy={feedbackBusyKey === feedbackKey}
+                      onSetFeedback={onSetFeedback}
+                      onRemoveFeedback={onRemoveFeedback}
+                    />
                   </div>
                   <div className="item-side">
                     <div className="score" title={`Issue fit score: ${ranked.fit_score}/100`}>

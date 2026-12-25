@@ -61,6 +61,14 @@ export function IconHistory(props: IconProps) {
   );
 }
 
+export function IconCheck(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="m3.25 8.4 3 3 6.5-6.8" />
+    </Svg>
+  );
+}
+
 export function IconSettings(props: IconProps) {
   return (
     <Svg {...props}>

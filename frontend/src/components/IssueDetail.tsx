@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { RULE_LABELS, buildContextPrompt, copyToClipboard, formatCompact, formatDate } from "../lib/format";
 import { renderMarkdown } from "../lib/markdown";
-import type { RankedIssue } from "../types";
+import type { FeedbackState, IssueFeedback, RankedIssue } from "../types";
+import FeedbackActions from "./FeedbackActions";
 import TopBar from "./TopBar";
 
 interface Props {
@@ -9,11 +10,26 @@ interface Props {
   bookmarked: boolean;
   bookmarkBusy?: boolean;
   onToggleBookmark: (issue: RankedIssue) => void;
+  feedback?: IssueFeedback;
+  feedbackBusy?: boolean;
+  onSetFeedback: (issue: RankedIssue, state: FeedbackState) => void;
+  onRemoveFeedback: (feedback: IssueFeedback) => void;
   backLabel: string;
   onBack: () => void;
 }
 
-export default function IssueDetail({ ranked, bookmarked, bookmarkBusy = false, onToggleBookmark, backLabel, onBack }: Props) {
+export default function IssueDetail({
+  ranked,
+  bookmarked,
+  bookmarkBusy = false,
+  onToggleBookmark,
+  feedback,
+  feedbackBusy = false,
+  onSetFeedback,
+  onRemoveFeedback,
+  backLabel,
+  onBack,
+}: Props) {
   const { issue, repo, game_plan: plan } = ranked;
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -92,6 +108,24 @@ export default function IssueDetail({ ranked, bookmarked, bookmarkBusy = false, 
           <div className="small score-card-label">ISSUE FIT</div>
           <div className="score-big">{ranked.fit_score}</div>
           <div className="small">OUT OF 100</div>
+          {(ranked.deterministic || ranked.exploration || (ranked.preference_delta || 0) !== 0) && (
+            <div className="score-meta">
+              {ranked.deterministic && <span className="pill det">Deterministic score</span>}
+              {ranked.exploration && <span className="pill explore" title="Exploration pick: preference weighting is skipped for this issue">Explore</span>}
+              {(ranked.preference_delta || 0) !== 0 && (
+                <span
+                  className={`pill pref ${(ranked.preference_delta || 0) > 0 ? "up" : "down"}`}
+                  title="Soft preference nudge from your done / not-interested history"
+                >
+                  {(ranked.preference_delta || 0) > 0 ? "+" : ""}
+                  {ranked.preference_delta} pref
+                </span>
+              )}
+              {typeof ranked.base_score === "number" && ranked.base_score !== ranked.fit_score && (
+                <span className="small">Base score {ranked.base_score}</span>
+              )}
+            </div>
+          )}
           <div className="score-actions">
             <a className="btn" href={issue.url} target="_blank" rel="noreferrer noopener">
               Open on GitHub ↗
@@ -108,6 +142,14 @@ export default function IssueDetail({ ranked, bookmarked, bookmarkBusy = false, 
             >
               {bookmarkBusy ? "Saving…" : bookmarked ? "✓ Saved · Remove" : "+ Save issue"}
             </button>
+            <div className="feedback-divider" />
+            <FeedbackActions
+              ranked={ranked}
+              feedback={feedback}
+              busy={feedbackBusy}
+              onSetFeedback={onSetFeedback}
+              onRemoveFeedback={onRemoveFeedback}
+            />
           </div>
         </aside>
       </div>

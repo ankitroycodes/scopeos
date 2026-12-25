@@ -23,7 +23,9 @@ from .repo_policy import MEGA_REPO_THRESHOLD, MIN_STARS
 from .schemas import (
     Bookmark,
     BookmarkRequest,
+    FeedbackRequest,
     HealthResponse,
+    IssueFeedback,
     LLMStatus,
     LLMTrace,
     LLMTestRequest,
@@ -116,7 +118,10 @@ async def _run_job(job: Job, pipeline: Pipeline, request: ScanRequest, storage: 
                 logger.warning("Ignoring malformed llm_trace event for scan %s", job.scan_id)
 
     try:
-        result = await pipeline.run_scan(job.scan_id, request, emit)
+        if getattr(pipeline, "supports_client_id", False):
+            result = await pipeline.run_scan(job.scan_id, request, emit, client_id=job.client_id)
+        else:
+            result = await pipeline.run_scan(job.scan_id, request, emit)
         job.result = result
         try:
             await storage.save_scan(job.client_id, result)
@@ -496,6 +501,43 @@ def create_app(settings: Settings | None = None, pipeline: Pipeline | None = Non
         removed = await request.app.state.storage.remove_bookmark(_client_id(x_client_id, client_id), bookmark_id)
         if not removed:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bookmark not found.")
+        return {"removed": True}
+
+    # ------------------------------------------------------------------
+    # Done / not-interested feedback
+    # ------------------------------------------------------------------
+
+    @app.post("/feedback", response_model=IssueFeedback, status_code=status.HTTP_201_CREATED)
+    async def set_feedback(
+        body: FeedbackRequest,
+        request: Request,
+        x_client_id: str | None = Header(default=None, alias="X-Client-Id"),
+    ) -> IssueFeedback:
+        try:
+            return await request.app.state.storage.set_feedback(_client_id(x_client_id, None), body)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.get("/feedback", response_model=list[IssueFeedback])
+    async def list_feedback(
+        request: Request,
+        client_id: str | None = Query(default=None),
+        x_client_id: str | None = Header(default=None, alias="X-Client-Id"),
+    ) -> list[IssueFeedback]:
+        return await request.app.state.storage.list_feedback(_client_id(x_client_id, client_id))
+
+    @app.delete("/feedback/{feedback_id}")
+    async def delete_feedback(
+        feedback_id: str,
+        request: Request,
+        client_id: str | None = Query(default=None),
+        x_client_id: str | None = Header(default=None, alias="X-Client-Id"),
+    ) -> dict[str, bool]:
+        removed = await request.app.state.storage.remove_feedback(
+            _client_id(x_client_id, client_id), feedback_id
+        )
+        if not removed:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feedback not found.")
         return {"removed": True}
 
     # ------------------------------------------------------------------

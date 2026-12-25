@@ -1,5 +1,7 @@
 import type { KeyboardEvent } from "react";
-import type { Bookmark, RankedIssue } from "../types";
+import { issueFeedbackKey } from "../lib/feedback";
+import type { Bookmark, FeedbackState, IssueFeedback, RankedIssue } from "../types";
+import FeedbackActions from "./FeedbackActions";
 import TopBar from "./TopBar";
 
 interface Props {
@@ -9,9 +11,24 @@ interface Props {
   onRemove: (issue: RankedIssue) => void;
   onBrowse: () => void;
   bookmarkBusyUrl: string | null;
+  feedbackByKey: Map<string, IssueFeedback>;
+  feedbackBusyKey: string | null;
+  onSetFeedback: (issue: RankedIssue, state: FeedbackState) => void;
+  onRemoveFeedback: (feedback: IssueFeedback) => void;
 }
 
-export default function SavedView({ bookmarks, loading, onOpen, onRemove, onBrowse, bookmarkBusyUrl }: Props) {
+export default function SavedView({
+  bookmarks,
+  loading,
+  onOpen,
+  onRemove,
+  onBrowse,
+  bookmarkBusyUrl,
+  feedbackByKey,
+  feedbackBusyKey,
+  onSetFeedback,
+  onRemoveFeedback,
+}: Props) {
   const onRowKeyDown = (event: KeyboardEvent<HTMLElement>, ranked: RankedIssue) => {
     if (event.target !== event.currentTarget) return;
     if (event.key === "Enter" || event.key === " ") {
@@ -48,6 +65,7 @@ export default function SavedView({ bookmarks, loading, onOpen, onRemove, onBrow
             const ranked = bookmark.issue;
             const { issue, repo } = ranked;
             const busy = bookmarkBusyUrl === issue.url;
+            const feedbackKey = issueFeedbackKey(ranked);
             const metaLine = [repo.full_name, ranked.skills_needed[0] || repo.language, ranked.estimated_effort].filter(Boolean).join(" · ");
             const description = ranked.summary || issue.body.trim().slice(0, 180);
             return (
@@ -66,6 +84,13 @@ export default function SavedView({ bookmarks, loading, onOpen, onRemove, onBrow
                   </div>
                   <div className="meta">{metaLine}</div>
                   {description && <div className="desc">{description}</div>}
+                  <FeedbackActions
+                    ranked={ranked}
+                    feedback={feedbackByKey.get(feedbackKey)}
+                    busy={feedbackBusyKey === feedbackKey}
+                    onSetFeedback={onSetFeedback}
+                    onRemoveFeedback={onRemoveFeedback}
+                  />
                 </div>
                 <div className="item-side">
                   <div className="score" title={`Issue fit score: ${ranked.fit_score}/100`}>

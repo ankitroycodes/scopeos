@@ -14,7 +14,17 @@ from typing import Any
 import httpx
 
 from .config import Settings
-from .schemas import Bookmark, RankedIssue, ScanHistoryItem, ScanResult, utcnow
+from .preferences import feedback_identity, issue_identity, repo_identity
+from .schemas import (
+    Bookmark,
+    FeedbackRequest,
+    IssueFeedback,
+    RankedIssue,
+    RepoMeta,
+    ScanHistoryItem,
+    ScanResult,
+    utcnow,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +55,7 @@ class Storage:
         self._repo_cache: dict[str, dict[str, Any]] = {}
         self._bookmarks: dict[str, dict[str, Bookmark]] = {}
         self._scans: dict[str, dict[str, Any]] = {}
+        self._feedback: dict[str, dict[str, IssueFeedback]] = {}
 
     @property
     def backend_name(self) -> str:
@@ -232,6 +243,180 @@ class Storage:
             except StorageError as exc:
                 logger.warning("Bookmark delete failed: %s", exc)
         return removed
+
+    # ------------------------------------------------------------------
+    # Done / not-interested issue & repo feedback
+    # ------------------------------------------------------------------
+
+    def _row_to_feedback(self, row: dict[str, Any]) -> IssueFeedback:
+        data = row.get("data") or {}
+        if isinstance(data, str):
+            try:
+                import json
+
+                data = json.loads(data)
+            except ValueError:
+                data = {}
+        issue_payload = data.get("issue") if isinstance(data, dict) else None
+        repo_payload = data.get("repo") if isinstance(data, dict) else None
+        issue = None
+        repo = None
+        try:
+            if issue_payload:
+                issue = RankedIssue.model_validate(issue_payload)
+            if repo_payload:
+                repo = RepoMeta.model_validate(repo_payload)
+        except Exception:  # noqa: BLE001 - keep feedback metadata if a snapshot is corrupt
+            issue = None
+            repo = None
+        target_type = row.get("target_type") or ("issue" if issue is not None else "repo")
+        return IssueFeedback(
+            id=str(row["id"]),
+            target_type=target_type,
+            state=row["state"],
+            key=str(row.get("decision_key") or row.get("key") or ""),
+            repo_full_name=str(row.get("repo_full_name") or ""),
+            issue_number=row.get("issue_number"),
+            issue_url=row.get("issue_url"),
+            title=str(row.get("title") or ""),
+            created_at=_parse_iso(row.get("created_at")) or utcnow(),
+            updated_at=_parse_iso(row.get("updated_at") or row.get("created_at")) or utcnow(),
+            issue=issue,
+            repo=repo,
+        )
+
+    async def list_feedback(self, client_id: str) -> list[IssueFeedback]:
+        if self._use_supabase:
+            try:
+                rows = await self._sb(
+                    "GET",
+                    "issue_feedback",
+                    params={"client_id": f"eq.{client_id}", "select": "*", "order": "updated_at.desc"},
+                )
+                if rows is not None:
+                    return [self._row_to_feedback(row) for row in rows]
+            except StorageError as exc:
+                logger.warning("Feedback list failed, using memory: %s", exc)
+        items = list(self._feedback.get(client_id, {}).values())
+        items.sort(key=lambda item: item.updated_at, reverse=True)
+        return items
+
+    async def set_feedback(self, client_id: str, request: FeedbackRequest) -> IssueFeedback:
+        if request.target_type == "repo" and request.repo is None and request.issue is not None:
+            request.repo = request.issue.repo
+        if request.target_type == "issue":
+            if request.issue is None:
+                raise ValueError("issue is required for an issue decision")
+            ranked = request.issue
+            key = issue_identity(ranked.repo.full_name, ranked.issue.number, ranked.issue.url)
+            repo_full_name = ranked.repo.full_name
+            issue_number: int | None = ranked.issue.number
+            issue_url: str | None = ranked.issue.url
+            title = ranked.issue.title
+            data = {"issue": ranked.model_dump(mode="json")}
+        else:
+            repo = request.repo
+            if repo is None:
+                raise ValueError("repo is required for a repo decision")
+            key = repo_identity(repo.full_name)
+            repo_full_name = repo.full_name
+            issue_number = None
+            issue_url = None
+            title = repo.full_name
+            data = {"repo": repo.model_dump(mode="json")}
+
+        existing = self._feedback.get(client_id, {}).get(key)
+        if existing is None and self._use_supabase:
+            try:
+                rows = await self._sb(
+                    "GET",
+                    "issue_feedback",
+                    params={
+                        "client_id": f"eq.{client_id}",
+                        "decision_key": f"eq.{key}",
+                        "select": "*",
+                        "limit": "1",
+                    },
+                )
+                if rows:
+                    existing = self._row_to_feedback(rows[0])
+                    self._feedback.setdefault(client_id, {})[key] = existing
+            except StorageError as exc:
+                logger.warning("Feedback lookup failed, using memory: %s", exc)
+
+        now = utcnow()
+        item = IssueFeedback(
+            id=existing.id if existing is not None else str(uuid.uuid4()),
+            target_type=request.target_type,
+            state=request.state,
+            key=key,
+            repo_full_name=repo_full_name,
+            issue_number=issue_number,
+            issue_url=issue_url,
+            title=title,
+            created_at=existing.created_at if existing is not None else now,
+            updated_at=now,
+            issue=request.issue if request.target_type == "issue" else None,
+            repo=request.repo if request.target_type == "repo" else None,
+        )
+        self._feedback.setdefault(client_id, {})[key] = item
+        if self._use_supabase:
+            row = {
+                "id": item.id,
+                "client_id": client_id,
+                "target_type": item.target_type,
+                "state": item.state,
+                "decision_key": item.key,
+                "repo_full_name": item.repo_full_name,
+                "issue_number": item.issue_number,
+                "issue_url": item.issue_url,
+                "title": item.title,
+                "data": data,
+                "created_at": item.created_at.isoformat(),
+                "updated_at": item.updated_at.isoformat(),
+            }
+            try:
+                await self._sb(
+                    "POST",
+                    "issue_feedback",
+                    params={"on_conflict": "client_id,decision_key"},
+                    json_body=row,
+                    headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+                )
+            except StorageError as exc:
+                logger.warning("Feedback write failed: %s", exc)
+        return item
+
+    async def remove_feedback(self, client_id: str, feedback_id: str) -> bool:
+        removed = False
+        bucket = self._feedback.get(client_id, {})
+        for key, item in list(bucket.items()):
+            if item.id == feedback_id:
+                del bucket[key]
+                removed = True
+                break
+        if self._use_supabase:
+            try:
+                rows = await self._sb(
+                    "DELETE",
+                    "issue_feedback",
+                    params={"id": f"eq.{feedback_id}", "client_id": f"eq.{client_id}"},
+                    headers={"Prefer": "return=representation"},
+                )
+                if rows:
+                    removed = True
+            except StorageError as exc:
+                logger.warning("Feedback delete failed: %s", exc)
+        return removed
+
+    async def get_feedback_map(self, client_id: str) -> dict[str, str]:
+        """Return ``{deterministic_key: state}`` for hard exclusion + weighting."""
+        result: dict[str, str] = {}
+        for item in await self.list_feedback(client_id):
+            key = feedback_identity(item)
+            if key:
+                result[key] = item.state
+        return result
 
     # ------------------------------------------------------------------
     # Scan history

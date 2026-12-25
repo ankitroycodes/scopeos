@@ -40,6 +40,31 @@ create table if not exists public.saved_issues (
 create index if not exists saved_issues_client_created_idx on public.saved_issues (client_id, created_at desc);
 
 -- ---------------------------------------------------------------------------
+-- issue_feedback — permanent done / not_interested decisions per client.
+-- decision_key is the deterministic issue identity (repo#number) or repo key
+-- (repo:owner/name), so an issue stays hidden across scans even when its URL
+-- or query string changes.
+-- ---------------------------------------------------------------------------
+create table if not exists public.issue_feedback (
+    id uuid primary key default gen_random_uuid(),
+    client_id text not null,
+    target_type text not null default 'issue' check (target_type in ('issue', 'repo')),
+    state text not null check (state in ('done', 'not_interested')),
+    decision_key text not null,
+    repo_full_name text not null default '',
+    issue_number integer,
+    issue_url text,
+    title text not null default '',
+    data jsonb not null default '{}'::jsonb,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    unique (client_id, decision_key)
+);
+
+create index if not exists issue_feedback_client_updated_idx on public.issue_feedback (client_id, updated_at desc);
+create index if not exists issue_feedback_client_target_idx on public.issue_feedback (client_id, target_type, state);
+
+-- ---------------------------------------------------------------------------
 -- scan_history — one row per completed scan, with the full ScanResult payload
 -- ---------------------------------------------------------------------------
 create table if not exists public.scan_history (
@@ -64,6 +89,7 @@ create index if not exists scan_history_client_created_idx on public.scan_histor
 -- ---------------------------------------------------------------------------
 alter table public.cached_repos enable row level security;
 alter table public.saved_issues enable row level security;
+alter table public.issue_feedback enable row level security;
 alter table public.scan_history enable row level security;
 
 -- Optional housekeeping: delete cached repos older than 30 days.

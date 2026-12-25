@@ -195,7 +195,12 @@ class LLMClient:
         }
         if use_json:
             kwargs["response_format"] = {"type": "json_object"}
-        resp = await self._client.chat.completions.create(**kwargs)
+        # Every AI call is bounded by a hard timeout so an unreachable or hung
+        # endpoint hands control back to the deterministic fallback promptly.
+        timeout = max(0.05, float(self.settings.llm_timeout_seconds))
+        resp = await asyncio.wait_for(
+            self._client.chat.completions.create(**kwargs), timeout=timeout
+        )
         choices = getattr(resp, "choices", None) or []
         if not choices:
             raise LLMError("Model returned no choices")
@@ -318,7 +323,7 @@ class LLMClient:
                     error=None,
                 )
                 return content
-        raise LLMError(f"LLM request failed: {last_exc}") from last_exc
+        raise LLMError(f"LLM request failed: {type(last_exc).__name__}: {str(last_exc).strip()}".rstrip(": ")) from last_exc
 
     async def _structured(
         self,

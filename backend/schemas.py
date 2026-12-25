@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def utcnow() -> datetime:
@@ -303,6 +303,11 @@ class RankedIssue(BaseModel):
     issue: IssueCandidate
     repo: RepoMeta
     fit_score: int = Field(ge=0, le=100)
+    # Score before soft preference weighting / deterministic fallback details.
+    base_score: int | None = None
+    preference_delta: int = 0
+    exploration: bool = False
+    deterministic: bool = False
     summary: str
     skills_needed: list[str] = Field(default_factory=list)
     estimated_effort: Effort = "1-3h"
@@ -369,14 +374,20 @@ class LLMTrace(BaseModel):
 
 class ScanStats(BaseModel):
     discovered_issues: int = 0
+    deduped_issues: int = 0
+    hidden_by_feedback: int = 0
     unique_repos: int = 0
     web_repos_found: int = 0
     issues_checked: int = 0
     issues_passed_filters: int = 0
     issues_scored: int = 0
     scoring_failures: int = 0
+    deterministic_issues: int = 0
     repos_scored: int = 0
     repo_scoring_fallbacks: int = 0
+    deterministic_repos: int = 0
+    preference_adjusted: int = 0
+    exploration_picks: int = 0
     llm_calls: int = 0
     rejection_counts: dict[str, int] = Field(default_factory=dict)
     duration_seconds: float = 0.0
@@ -386,6 +397,10 @@ class ScanResult(BaseModel):
     scan_id: str
     created_at: datetime = Field(default_factory=utcnow)
     profile: Profile
+    # "ai" = every scoring step used the model; "hybrid" = some deterministic
+    # fallbacks; "deterministic" = fully offline GitHub-API-only pipeline.
+    mode: Literal["ai", "hybrid", "deterministic"] = "ai"
+    mode_reason: str | None = None
     repos: list[RankedRepo] = Field(default_factory=list)
     top_repos: list[TopRepo] = Field(default_factory=list)
     top_picks: list[RankedIssue] = Field(default_factory=list)
@@ -455,6 +470,48 @@ class ScanHistoryItem(BaseModel):
     issue_count: int = 0
     repo_count: int = 0
     duration_seconds: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Persistent done / not-interested feedback
+# ---------------------------------------------------------------------------
+
+FeedbackState = Literal["done", "not_interested"]
+FeedbackTarget = Literal["issue", "repo"]
+
+
+class FeedbackRequest(BaseModel):
+    state: FeedbackState
+    target_type: FeedbackTarget = "issue"
+    issue: RankedIssue | None = None
+    repo: RepoMeta | None = None
+
+    @model_validator(mode="after")
+    def _require_target(self) -> "FeedbackRequest":
+        if self.target_type == "issue":
+            if self.issue is None:
+                raise ValueError("issue is required when target_type is 'issue'")
+        else:
+            if self.repo is None and self.issue is not None:
+                self.repo = self.issue.repo
+            if self.repo is None:
+                raise ValueError("repo is required when target_type is 'repo'")
+        return self
+
+
+class IssueFeedback(BaseModel):
+    id: str
+    target_type: FeedbackTarget = "issue"
+    state: FeedbackState
+    key: str
+    repo_full_name: str
+    issue_number: int | None = None
+    issue_url: str | None = None
+    title: str = ""
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+    issue: RankedIssue | None = None
+    repo: RepoMeta | None = None
 
 
 # ---------------------------------------------------------------------------

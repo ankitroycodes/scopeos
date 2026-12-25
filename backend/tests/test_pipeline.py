@@ -405,22 +405,41 @@ async def test_query_generation_failure_uses_fallback_templates():
     assert all("is:issue" in q and "is:open" in q for q in result.github_queries)
 
 
-async def test_partial_scoring_failure_is_reported_and_skipped():
+async def test_partial_scoring_failure_falls_back_deterministically():
     pipeline, gh, llm, _, _ = build_scenario()
     llm.fail_numbers = {4}
     result = await pipeline.run_scan("scan-partial", ProfileRequest(skills=["Python"]))
-    assert result.stats.issues_scored == 2
+    assert result.stats.issues_scored == 3
     assert result.stats.scoring_failures == 1
+    assert result.stats.deterministic_issues == 1
     assert any("1 of 3 issue(s) could not be scored" in w for w in result.warnings)
-    assert [p.issue.number for p in result.top_picks] == [1, 7]
-    assert llm.plan_calls == [("acme/alpha", 1), ("web/underrated", 7)]
+    assert any("deterministic fallback" in w for w in result.warnings)
+    assert result.top_picks[0].issue.number == 1
+    fallback = next(p for p in result.top_picks if p.issue.number == 4)
+    assert fallback.deterministic is True and fallback.game_plan is not None
+    assert result.mode == "hybrid" and result.mode_reason
 
 
-async def test_all_scoring_failures_raise_pipeline_error():
+async def test_all_issue_scoring_failures_fall_back_deterministically():
     pipeline, gh, llm, _, _ = build_scenario()
     llm.fail_numbers = {1, 4, 7}
-    with pytest.raises(PipelineError, match="LLM scoring failed for all 3"):
-        await pipeline.run_scan("scan-bad", ProfileRequest(skills=["Python"]))
+    # Even a fully dead model endpoint must not abort the scan.
+    llm.fail_queries = True
+    llm.fail_repo_scores = {"acme/alpha", "web/underrated"}
+    llm.plans_fail = {1, 4, 7}
+    result = await pipeline.run_scan("scan-bad", ProfileRequest(skills=["Python"]))
+    assert result.stats.issues_scored >= 1
+    assert result.stats.scoring_failures == result.stats.issues_scored
+    assert result.stats.deterministic_issues == result.stats.issues_scored
+    assert result.stats.repos_scored >= 1
+    assert result.stats.deterministic_repos == result.stats.repos_scored
+    assert result.mode == "deterministic"
+    assert "deterministic" in (result.mode_reason or "").lower()
+    assert result.top_picks
+    assert all(pick.deterministic for pick in result.top_picks)
+    assert all(pick.fit_score > 0 for pick in result.top_picks)
+    assert all(pick.game_plan is not None for pick in result.top_picks)
+    assert any("built-in search templates" in w for w in result.warnings)
 
 
 async def test_no_passing_issues_returns_empty_result_without_scoring():
@@ -440,14 +459,18 @@ async def test_no_passing_issues_returns_empty_result_without_scoring():
     assert any("No issues passed the health filters" in e.message for e in events)
 
 
-async def test_game_plan_failure_is_non_fatal():
+async def test_game_plan_failure_falls_back_to_deterministic_plan():
     pipeline, gh, llm, _, _ = build_scenario()
     llm.plans_fail = {1}
     result = await pipeline.run_scan("scan-plan-fail", ProfileRequest(skills=["Python"]))
     assert result.top_picks[0].issue.number == 1
-    assert result.top_picks[0].game_plan is None
+    # The failed AI plan falls back to a deterministic plan built from the file tree.
+    fallback_plan = result.top_picks[0].game_plan
+    assert fallback_plan is not None
+    assert "Read `CONTRIBUTING.md`" in fallback_plan.steps_markdown
     assert result.top_picks[1].game_plan is not None
-    assert any("1 of 2 game plan(s) could not be generated" in w for w in result.warnings)
+    assert any("fell back to deterministic steps" in w for w in result.warnings)
+    assert result.mode == "hybrid"
 
 
 async def test_web_repos_are_capped_and_deduped():
@@ -765,15 +788,19 @@ async def test_top_repo_keeps_only_top_three_starter_issues_but_scores_all():
     gh.query_issues = {main_query: [issue("acme/many", n) for n in numbers]}
     gh.beginner_issues["acme/many"] = [issue("acme/many", n) for n in numbers]
     gh.trees = {}
-    # Issue #5 fails scoring, leaving four scored issues for one repo.
+    # Issue #5 fails AI scoring, gets a deterministic fallback score, and is
+    # still ranked alongside the four AI-scored issues.
     llm.scores = {1: 61, 2: 95, 3: 70, 4: 88, 5: 99}
     llm.fail_numbers = {5}
 
     result = await pipeline.run_scan("scan-many", ProfileRequest(skills=["Python"]))
-    assert result.stats.issues_scored == 4
-    assert len(result.repos) == 1 and len(result.repos[0].issues) == 4
+    assert result.stats.issues_scored == 5
+    assert result.stats.deterministic_issues == 1
+    assert len(result.repos) == 1 and len(result.repos[0].issues) == 5
     top = result.top_repos[0]
-    assert [i.issue.number for i in top.starter_issues] == [2, 4, 3]  # top 3 by fit_score
+    assert len(top.starter_issues) == 3
+    assert [i.issue.number for i in top.starter_issues][:2] == [2, 4]  # top scored first
+    assert top.starter_issues[2].issue.number in {3, 5}
     assert top.open_beginner_issues_count == 5
     assert llm.repo_score_calls == ["acme/many"]
 

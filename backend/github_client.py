@@ -339,75 +339,141 @@ class GitHubClient:
         raw = await self._get_json(f"/repos/{full_name}")
         return map_repo(raw) if raw else None
 
-    async def search_issues(self, query: str, *, per_page: int = 30, sort: str = "updated") -> list[IssueCandidate]:
+    async def search_issues(
+        self, query: str, *, per_page: int = 30, sort: str = "updated", pages: int = 1
+    ) -> list[IssueCandidate]:
         query = normalize_issue_query(query)
-        try:
-            resp = await self._request(
-                "GET",
-                "/search/issues",
-                params={"q": query, "per_page": per_page, "sort": sort, "order": "desc"},
-            )
-        except GitHubNotFound:
-            _emit_search_log("issue", query, status=404, total_count=None, returned=0)
-            return []
-        except GitHubError as exc:
+        issues: list[IssueCandidate] = []
+        seen: set[tuple[str, int]] = set()
+        total_pages = max(1, int(pages))
+        fetched_raw = 0
+        total_count: Any = None
+        status_code: int | None = None
+        for page in range(1, total_pages + 1):
+            params: dict[str, Any] = {
+                "q": query,
+                "per_page": per_page,
+                "sort": sort,
+                "order": "desc",
+            }
+            if total_pages > 1:
+                params["page"] = page
+            try:
+                resp = await self._request("GET", "/search/issues", params=params)
+            except GitHubNotFound:
+                _emit_search_log(
+                    "issue", query, status=404, total_count=total_count, returned=len(issues)
+                )
+                return issues
+            except GitHubError as exc:
+                _emit_search_log(
+                    "issue",
+                    query,
+                    status=getattr(exc, "status_code", None),
+                    total_count=None,
+                    returned=0,
+                    error=str(exc),
+                )
+                raise
+            data = resp.json()
+            if not isinstance(data, dict):
+                data = {}
+            total_count = data.get("total_count")
+            status_code = resp.status_code
+            items = data.get("items") or []
+            fetched_raw += len(items)
+            added = 0
+            for raw in items:
+                if "pull_request" in raw:
+                    continue
+                try:
+                    issue = map_issue(raw)
+                except Exception:
+                    continue
+                key = (issue.repo_full_name.lower(), issue.number)
+                if key in seen:
+                    continue
+                seen.add(key)
+                issues.append(issue)
+                added += 1
             _emit_search_log(
                 "issue",
                 query,
-                status=getattr(exc, "status_code", None),
-                total_count=None,
-                returned=0,
-                error=str(exc),
+                status=resp.status_code,
+                total_count=total_count,
+                returned=len(issues) if total_pages > 1 else added,
             )
-            raise
-        data = resp.json()
-        if not isinstance(data, dict):
-            data = {}
-        total_count = data.get("total_count")
-        issues: list[IssueCandidate] = []
-        for raw in data.get("items") or []:
-            if "pull_request" in raw:
-                continue
-            try:
-                issues.append(map_issue(raw))
-            except Exception:
-                continue
-        _emit_search_log("issue", query, status=resp.status_code, total_count=total_count, returned=len(issues))
+            if len(items) < per_page:
+                break
+            if isinstance(total_count, int) and fetched_raw >= total_count:
+                break
         return issues
 
-    async def search_repositories(self, query: str, *, per_page: int = 30, sort: str = "updated") -> list[RepoMeta]:
-        try:
-            resp = await self._request(
-                "GET",
-                "/search/repositories",
-                params={"q": query, "per_page": per_page, "sort": sort, "order": "desc"},
-            )
-        except GitHubNotFound:
-            _emit_search_log("repository", query, status=404, total_count=None, returned=0)
-            return []
-        except GitHubError as exc:
+    async def search_repositories(
+        self, query: str, *, per_page: int = 30, sort: str = "updated", pages: int = 1
+    ) -> list[RepoMeta]:
+        repos: list[RepoMeta] = []
+        seen: set[str] = set()
+        total_pages = max(1, int(pages))
+        fetched_raw = 0
+        total_count: Any = None
+        for page in range(1, total_pages + 1):
+            params: dict[str, Any] = {
+                "q": query,
+                "per_page": per_page,
+                "sort": sort,
+                "order": "desc",
+            }
+            if total_pages > 1:
+                params["page"] = page
+            try:
+                resp = await self._request("GET", "/search/repositories", params=params)
+            except GitHubNotFound:
+                _emit_search_log(
+                    "repository", query, status=404, total_count=total_count, returned=len(repos)
+                )
+                return repos
+            except GitHubError as exc:
+                _emit_search_log(
+                    "repository",
+                    query,
+                    status=getattr(exc, "status_code", None),
+                    total_count=None,
+                    returned=0,
+                    error=str(exc),
+                )
+                raise
+            data = resp.json()
+            if not isinstance(data, dict):
+                data = {}
+            total_count = data.get("total_count")
+            items = data.get("items") or []
+            fetched_raw += len(items)
+            added = 0
+            for raw in items:
+                if not isinstance(raw, dict) or not raw.get("full_name"):
+                    continue
+                try:
+                    repo = map_repo(raw)
+                except Exception:
+                    continue
+                key = repo.full_name.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                repos.append(repo)
+                added += 1
             _emit_search_log(
                 "repository",
                 query,
-                status=getattr(exc, "status_code", None),
-                total_count=None,
-                returned=0,
-                error=str(exc),
+                status=resp.status_code,
+                total_count=total_count,
+                returned=len(repos) if total_pages > 1 else added,
             )
-            raise
-        data = resp.json()
-        if not isinstance(data, dict):
-            data = {}
-        total_count = data.get("total_count")
-        repos: list[RepoMeta] = []
-        for raw in data.get("items") or []:
-            if not isinstance(raw, dict) or not raw.get("full_name"):
-                continue
-            try:
-                repos.append(map_repo(raw))
-            except Exception:
-                continue
-        _emit_search_log("repository", query, status=resp.status_code, total_count=total_count, returned=len(repos))
+            if len(items) < per_page:
+                break
+            if isinstance(total_count, int) and fetched_raw >= total_count:
+                break
         return repos
 
     async def get_user_repos(self, handle: str, *, max_pages: int = 3) -> list[dict[str, Any]]:

@@ -1,6 +1,8 @@
 import type {
   Bookmark,
+  FeedbackRequest,
   HealthResponse,
+  IssueFeedback,
   LLMStatus,
   LLMTestRequest,
   LLMTrace,
@@ -100,6 +102,12 @@ export const api = {
     request<Bookmark>("/bookmark", { method: "POST", body: { issue }, clientId }),
   removeBookmark: (bookmarkId: string, clientId: string) =>
     request<{ removed: boolean }>(`/bookmark/${encodeURIComponent(bookmarkId)}`, { method: "DELETE", clientId }),
+
+  listFeedback: (clientId: string) => request<IssueFeedback[]>("/feedback", { clientId }),
+  setFeedback: (body: FeedbackRequest, clientId: string) =>
+    request<IssueFeedback>("/feedback", { method: "POST", body, clientId }),
+  removeFeedback: (feedbackId: string, clientId: string) =>
+    request<{ removed: boolean }>(`/feedback/${encodeURIComponent(feedbackId)}`, { method: "DELETE", clientId }),
 
   listScans: (clientId: string) => request<ScanHistoryItem[]>("/scans", { clientId }),
   getScanResult: (scanId: string, clientId: string) =>

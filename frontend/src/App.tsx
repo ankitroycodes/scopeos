@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api } from "./api";
 import CommandPalette, { type PaletteItem } from "./components/CommandPalette";
+import FeedbackView from "./components/FeedbackView";
 import HistoryView from "./components/HistoryView";
 import HowItWorks from "./components/HowItWorks";
 import IssueDetail from "./components/IssueDetail";
@@ -12,6 +13,7 @@ import SettingsView from "./components/SettingsView";
 import TopBar, { TopBarActionsContext } from "./components/TopBar";
 import {
   IconBookmark,
+  IconCheck,
   IconChevrons,
   IconCompass,
   IconHistory,
@@ -19,20 +21,24 @@ import {
   IconSearch,
   IconSettings,
 } from "./components/icons";
+import { issueFeedbackKey, repoFeedbackKey } from "./lib/feedback";
 import { formatDate, getClientId } from "./lib/format";
 import type {
   Bookmark,
+  FeedbackState,
   HealthResponse,
+  IssueFeedback,
   LLMStatus,
   RankedIssue,
+  RepoMeta,
   ScanEvent,
   ScanHistoryItem,
   ScanRequest,
   ScanResult,
 } from "./types";
 
-type View = "discover" | "scanning" | "results" | "issue" | "saved" | "history";
-type IssueOrigin = "results" | "saved";
+type View = "discover" | "scanning" | "results" | "issue" | "saved" | "history" | "feedback";
+type IssueOrigin = "results" | "saved" | "feedback";
 
 interface ActiveScan {
   scanId: string;
@@ -59,6 +65,9 @@ export default function App() {
   const [bookmarksLoading, setBookmarksLoading] = useState(true);
   const [history, setHistory] = useState<ScanHistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(true);
+  const [feedbackList, setFeedbackList] = useState<IssueFeedback[]>([]);
+  const [feedbackLoading, setFeedbackLoading] = useState(true);
+  const [feedbackBusyKey, setFeedbackBusyKey] = useState<string | null>(null);
 
   const [scan, setScan] = useState<ActiveScan | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
@@ -107,6 +116,16 @@ export default function App() {
     }
   }, [clientId]);
 
+  const refreshFeedback = useCallback(async () => {
+    try {
+      setFeedbackList(await api.listFeedback(clientId));
+    } catch {
+      // Connectivity problems are surfaced by the boot check; keep existing state.
+    } finally {
+      setFeedbackLoading(false);
+    }
+  }, [clientId]);
+
   // Re-check the model periodically and whenever the window regains focus, so the
   // sidebar pill reflects an endpoint that went down after page load. Polls use the
   // light check (model listing only) so no tokens are spent.
@@ -150,8 +169,9 @@ export default function App() {
   useEffect(() => {
     void refreshBookmarks();
     void refreshHistory();
+    void refreshFeedback();
     void bootstrap();
-  }, [refreshBookmarks, refreshHistory, bootstrap]);
+  }, [refreshBookmarks, refreshHistory, refreshFeedback, bootstrap]);
 
   useEffect(
     () => () => {
@@ -183,12 +203,68 @@ export default function App() {
       if (mainRef.current) mainRef.current.scrollTop = 0;
       if (next === "saved") void refreshBookmarks();
       if (next === "history") void refreshHistory();
+      if (next === "feedback") void refreshFeedback();
     },
-    [refreshBookmarks, refreshHistory],
+    [refreshBookmarks, refreshFeedback, refreshHistory],
   );
 
   const bookmarkByUrl = useMemo(() => new Map(bookmarks.map((bookmark) => [bookmark.issue.issue.url, bookmark])), [bookmarks]);
   const isBookmarked = useCallback((url: string) => bookmarkByUrl.has(url), [bookmarkByUrl]);
+  const feedbackByKey = useMemo(() => new Map(feedbackList.map((item) => [item.key, item])), [feedbackList]);
+
+  const upsertFeedback = useCallback((created: IssueFeedback) => {
+    setFeedbackList((prev) => [created, ...prev.filter((item) => item.key !== created.key && item.id !== created.id)]);
+  }, []);
+
+  const setIssueFeedback = useCallback(
+    async (issue: RankedIssue, state: FeedbackState) => {
+      const key = issueFeedbackKey(issue);
+      setFeedbackBusyKey(key);
+      try {
+        const created = await api.setFeedback({ state, target_type: "issue", issue }, clientId);
+        upsertFeedback(created);
+        showToast(state === "done" ? "Marked done — hidden from future scans" : "Marked not interested — hidden from future scans");
+      } catch (error) {
+        showToast(error instanceof ApiError ? error.message : "Could not save feedback.");
+      } finally {
+        setFeedbackBusyKey(null);
+      }
+    },
+    [clientId, showToast, upsertFeedback],
+  );
+
+  const setRepoFeedback = useCallback(
+    async (repo: RepoMeta, state: FeedbackState) => {
+      const key = repoFeedbackKey(repo.full_name);
+      setFeedbackBusyKey(key);
+      try {
+        const created = await api.setFeedback({ state, target_type: "repo", repo }, clientId);
+        upsertFeedback(created);
+        showToast(state === "done" ? "Repo marked done — hidden from future scans" : "Repo marked not interested — hidden from future scans");
+      } catch (error) {
+        showToast(error instanceof ApiError ? error.message : "Could not save feedback.");
+      } finally {
+        setFeedbackBusyKey(null);
+      }
+    },
+    [clientId, showToast, upsertFeedback],
+  );
+
+  const removeFeedback = useCallback(
+    async (feedback: IssueFeedback) => {
+      setFeedbackBusyKey(feedback.key);
+      try {
+        await api.removeFeedback(feedback.id, clientId);
+        setFeedbackList((prev) => prev.filter((item) => item.id !== feedback.id));
+        showToast("Undone — it can appear in future scans again");
+      } catch (error) {
+        showToast(error instanceof ApiError ? error.message : "Could not undo feedback.");
+      } finally {
+        setFeedbackBusyKey(null);
+      }
+    },
+    [clientId, showToast],
+  );
 
   const toggleBookmark = useCallback(
     async (issue: RankedIssue) => {
@@ -228,6 +304,7 @@ export default function App() {
     const repoCount = nextResult.top_repos.length || nextResult.repos.length;
     showToast(`Scan complete: ${repoCount} repo${repoCount === 1 ? "" : "s"} ranked`);
     void refreshHistory();
+    void refreshFeedback();
   };
 
   const finishScan = async (id: string): Promise<void> => {
@@ -444,6 +521,15 @@ export default function App() {
       run: () => go("saved"),
     },
     {
+      id: "nav-feedback",
+      group: "Pages",
+      label: "Done & not interested",
+      hint: `${feedbackList.length} decision${feedbackList.length === 1 ? "" : "s"}`,
+      keywords: "feedback done not interested history undo exclude",
+      icon: <IconCheck size={15} />,
+      run: () => go("feedback"),
+    },
+    {
       id: "nav-history",
       group: "Pages",
       label: "Scan history",
@@ -526,6 +612,17 @@ export default function App() {
               <IconBookmark size={16} />
               <span className="nav-label">Saved issues</span>
               <span className="cnt">{bookmarks.length}</span>
+            </button>
+            <button
+              type="button"
+              className={view === "feedback" ? "on" : ""}
+              aria-current={view === "feedback" ? "page" : undefined}
+              onClick={() => go("feedback")}
+              title="Done & not interested"
+            >
+              <IconCheck size={16} />
+              <span className="nav-label">Feedback</span>
+              <span className="cnt">{feedbackList.length}</span>
             </button>
             <button
               type="button"
@@ -665,6 +762,11 @@ export default function App() {
               isBookmarked={isBookmarked}
               onToggleBookmark={toggleBookmark}
               bookmarkBusyUrl={bookmarkBusyUrl}
+              feedbackByKey={feedbackByKey}
+              feedbackBusyKey={feedbackBusyKey}
+              onSetFeedback={setIssueFeedback}
+              onRemoveFeedback={removeFeedback}
+              onSetRepoFeedback={setRepoFeedback}
             />
           )}
           {view === "results" && !result && (
@@ -691,8 +793,12 @@ export default function App() {
               bookmarked={isBookmarked(selected.issue.url)}
               bookmarkBusy={bookmarkBusyUrl === selected.issue.url}
               onToggleBookmark={toggleBookmark}
-              backLabel={issueOrigin === "saved" ? "Back to saved issues" : "Back to results"}
-              onBack={() => go(issueOrigin === "saved" ? "saved" : "results")}
+              feedback={feedbackByKey.get(issueFeedbackKey(selected))}
+              feedbackBusy={feedbackBusyKey === issueFeedbackKey(selected)}
+              onSetFeedback={setIssueFeedback}
+              onRemoveFeedback={removeFeedback}
+              backLabel={issueOrigin === "saved" ? "Back to saved issues" : issueOrigin === "feedback" ? "Back to feedback" : "Back to results"}
+              onBack={() => go(issueOrigin)}
             />
           )}
           {view === "issue" && !selected && (
@@ -721,6 +827,21 @@ export default function App() {
               onRemove={toggleBookmark}
               onBrowse={() => go("discover")}
               bookmarkBusyUrl={bookmarkBusyUrl}
+              feedbackByKey={feedbackByKey}
+              feedbackBusyKey={feedbackBusyKey}
+              onSetFeedback={setIssueFeedback}
+              onRemoveFeedback={removeFeedback}
+            />
+          )}
+
+          {view === "feedback" && (
+            <FeedbackView
+              feedback={feedbackList}
+              loading={feedbackLoading}
+              busyKey={feedbackBusyKey}
+              onOpenIssue={(issue) => openIssue(issue, "feedback")}
+              onUndo={(feedback) => void removeFeedback(feedback)}
+              onBrowse={() => go("discover")}
             />
           )}
 
@@ -743,6 +864,9 @@ export default function App() {
           </button>
           <button type="button" className="foot-link" onClick={() => go("saved")}>
             Saved issues
+          </button>
+          <button type="button" className="foot-link" onClick={() => go("feedback")}>
+            Feedback
           </button>
           <button type="button" className="foot-link" onClick={() => go("history")}>
             Scan history

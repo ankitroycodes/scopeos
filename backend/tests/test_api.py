@@ -478,6 +478,61 @@ def test_bookmarks_crud_and_isolation(api):
     assert client.delete(f"/bookmark/{bookmark['id']}", headers=HEADERS_A).status_code == 404
 
 
+def test_feedback_crud_hard_exclusion_metadata_and_isolation(api):
+    client, storage = api
+    ranked = make_ranked()
+
+    created = client.post(
+        "/feedback",
+        json={"state": "not_interested", "target_type": "issue", "issue": ranked.model_dump(mode="json")},
+        headers=HEADERS_A,
+    )
+    assert created.status_code == 201
+    feedback = created.json()
+    assert feedback["id"]
+    assert feedback["key"] == "acme/demo#3"
+    assert feedback["target_type"] == "issue"
+    assert feedback["state"] == "not_interested"
+    assert feedback["issue"]["issue"]["number"] == 3
+
+    # Upsert on the same deterministic issue key updates state in place.
+    updated = client.post(
+        "/feedback",
+        json={"state": "done", "target_type": "issue", "issue": ranked.model_dump(mode="json")},
+        headers=HEADERS_A,
+    )
+    assert updated.status_code == 201
+    assert updated.json()["id"] == feedback["id"]
+    assert updated.json()["state"] == "done"
+
+    # Repo-level decision uses the repo snapshot via the issue fallback.
+    repo_fb = client.post(
+        "/feedback",
+        json={"state": "not_interested", "target_type": "repo", "issue": ranked.model_dump(mode="json")},
+        headers=HEADERS_A,
+    )
+    assert repo_fb.status_code == 201
+    assert repo_fb.json()["key"] == "repo:acme/demo"
+    assert repo_fb.json()["target_type"] == "repo"
+
+    listed = client.get("/feedback", headers=HEADERS_A)
+    assert listed.status_code == 200
+    assert {item["key"] for item in listed.json()} == {"acme/demo#3", "repo:acme/demo"}
+    # Client isolation: client B sees none and cannot delete client A's rows.
+    assert client.get("/feedback", headers=HEADERS_B).json() == []
+    assert client.delete(f"/feedback/{feedback['id']}", headers=HEADERS_B).status_code == 404
+    assert len(client.get("/feedback", headers=HEADERS_A).json()) == 2
+
+    # Validation: an issue decision requires an issue snapshot.
+    bad = client.post("/feedback", json={"state": "done", "target_type": "issue"}, headers=HEADERS_A)
+    assert bad.status_code == 422
+
+    assert client.delete(f"/feedback/{feedback['id']}", headers=HEADERS_A).json() == {"removed": True}
+    remaining = client.get("/feedback", headers=HEADERS_A).json()
+    assert [item["key"] for item in remaining] == ["repo:acme/demo"]
+    assert client.delete(f"/feedback/{feedback['id']}", headers=HEADERS_A).status_code == 404
+
+
 def test_cors_headers_for_frontend_origin(api):
     client, _ = api
     preflight = client.options(
