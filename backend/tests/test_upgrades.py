@@ -12,14 +12,25 @@ from types import SimpleNamespace
 
 import httpx
 
+from backend.config import Settings
 from backend.deterministic import (
     deterministic_game_plan,
     deterministic_issue_fit_score,
     deterministic_repo_fit_score,
     deterministic_triage,
+    issue_friction_penalty,
 )
-from backend.llm_client import LLMClient, LLMError
-from backend.pipeline import Pipeline
+from backend.github_client import GitHubError
+from backend.llm_client import LLMClient, LLMError, LLMValidationError, is_offline_error
+from backend.pipeline import OFFLINE_AI_WARNING, Pipeline
+from backend.repo_policy import (
+    REPEAT_CONTRIBUTOR_BOOST,
+    detect_ci_workflows,
+    detect_has_tests,
+    discovery_priority,
+    practice_repo_reason,
+    repeat_contributor_boost,
+)
 from backend.preferences import (
     EXPLORATION_FRACTION,
     PREFERENCE_MAX_BOOST,
@@ -40,6 +51,7 @@ from backend.schemas import (
 )
 from backend.tests.test_github_client import make_client, raw_issue
 from backend.tests.test_pipeline import (
+    NOW,
     FakeGitHub,
     FakeLLM,
     build_scenario,
@@ -212,13 +224,16 @@ async def test_hanging_ai_times_out_and_runs_deterministic_pipeline():
     result = await pipeline.run_scan("scan-hang", ProfileRequest(skills=["Python"]))
 
     assert result.mode == "deterministic"
+    assert result.mode_reason and "unreachable" in result.mode_reason.lower()
     assert result.stats.llm_calls == 0
     assert result.stats.deterministic_issues == result.stats.issues_scored >= 1
     assert result.stats.deterministic_repos == result.stats.repos_scored >= 1
     assert result.top_picks
     assert all(pick.deterministic for pick in result.top_picks)
     assert all(pick.game_plan is not None for pick in result.top_picks)
-    assert any("built-in search templates" in w for w in result.warnings)
+    # One collapsed offline warning instead of one per fallback stage.
+    assert len(result.warnings) == 1
+    assert "AI endpoint unreachable" in result.warnings[0]
 
 
 async def test_llm_client_enforces_hard_request_timeout():
@@ -276,6 +291,360 @@ def test_deterministic_scoring_uses_only_github_signals():
     assert "CONTRIBUTING.md" in plan.files_to_read
     # Same inputs always produce the same output.
     assert deterministic_triage(issue_obj, gh_repo, signals, None) == triage
+
+
+def test_offline_error_classification_excludes_validation_and_generic_errors():
+    class APIConnectionError(Exception):
+        pass
+
+    assert is_offline_error(ConnectionError("Connection refused"))
+    assert is_offline_error(TimeoutError("request timed out"))
+    assert is_offline_error(APIConnectionError("dial tcp failed"))
+    assert is_offline_error(LLMError("LLM request failed: APIConnectionError: unreachable"))
+
+    wrapped = LLMError("request failed")
+    wrapped.__cause__ = ConnectionError("connect call failed")
+    assert is_offline_error(wrapped)
+
+    assert not is_offline_error(None)
+    assert not is_offline_error(LLMError("model returned garbage twice"))
+    assert not is_offline_error(LLMError("repo score model timeout"))
+    assert not is_offline_error(LLMValidationError("model returned invalid JSON twice"))
+    assert not is_offline_error(ValueError("bad json"))
+
+
+class OfflineAtQueriesLLM:
+    model = "offline-model"
+
+    def __init__(self):
+        self.calls = 0
+        self.call_log: list[str] = []
+
+    async def generate_queries(self, profile):
+        self.calls += 1
+        self.call_log.append("queries")
+        raise ConnectionError("Connection refused")
+
+    async def score_repo(self, *args, **kwargs):
+        self.calls += 1
+        self.call_log.append("score_repo")
+        raise AssertionError("score_repo should be skipped once offline")
+
+    async def triage(self, *args, **kwargs):
+        self.calls += 1
+        self.call_log.append("triage")
+        raise AssertionError("triage should be skipped once offline")
+
+    async def game_plan(self, *args, **kwargs):
+        self.calls += 1
+        self.call_log.append("game_plan")
+        raise AssertionError("game_plan should be skipped once offline")
+
+
+async def test_offline_circuit_breaker_short_circuits_llm_calls_and_warns_once():
+    pipeline, gh, _llm, _storage, _settings = build_scenario()
+    pipeline.web_provider = None
+    gh.contains_issues = {
+        "language:Python": [issue("acme/alpha", 1), issue("web/underrated", 7)]
+    }
+    llm = OfflineAtQueriesLLM()
+    pipeline.llm = llm
+
+    result = await pipeline.run_scan("scan-offline", ProfileRequest(skills=["Python"]))
+
+    assert result.mode == "deterministic"
+    assert result.mode_reason and "unreachable" in result.mode_reason
+    # Only the first (query generation) call ran; every later stage short-circuited.
+    assert llm.call_log == ["queries"]
+    assert result.stats.llm_calls == 1
+    assert result.warnings == [OFFLINE_AI_WARNING]
+    assert result.stats.deterministic_issues == result.stats.issues_scored >= 1
+    assert result.stats.deterministic_repos == result.stats.repos_scored >= 1
+    assert result.top_picks and all(p.deterministic for p in result.top_picks)
+    assert all(p.game_plan is not None for p in result.top_picks)
+
+
+class OfflineDuringRepoScoringLLM(FakeLLM):
+    def __init__(self):
+        super().__init__()
+        self.call_log: list[str] = []
+
+    async def generate_queries(self, profile):
+        self.call_log.append("queries")
+        return await super().generate_queries(profile)
+
+    async def score_repo(self, profile, repo, signals, starter_issues, **kwargs):
+        self.calls += 1
+        self.call_log.append("score_repo")
+        raise LLMError("LLM request failed: APIConnectionError: connection refused")
+
+    async def triage(self, profile, issue_obj, repo):
+        self.call_log.append("triage")
+        return await super().triage(profile, issue_obj, repo)
+
+    async def game_plan(self, profile, issue_obj, repo, tree, contributing_path, docs_snippets):
+        self.call_log.append("game_plan")
+        return await super().game_plan(profile, issue_obj, repo, tree, contributing_path, docs_snippets)
+
+
+async def test_offline_during_repo_scoring_skips_triage_and_game_plan_calls():
+    pipeline, _gh, _llm, _storage, _settings = build_scenario()
+    llm = OfflineDuringRepoScoringLLM()
+    pipeline.llm = llm
+
+    result = await pipeline.run_scan("scan-offline-mid", ProfileRequest(skills=["Python"]))
+
+    assert result.mode == "deterministic"
+    assert result.mode_reason and "unreachable" in result.mode_reason
+    assert llm.call_log[0] == "queries"
+    assert "score_repo" in llm.call_log
+    assert "triage" not in llm.call_log and "game_plan" not in llm.call_log
+    assert result.warnings == [OFFLINE_AI_WARNING]
+    assert result.stats.deterministic_issues == result.stats.issues_scored >= 1
+    assert result.stats.deterministic_repos == result.stats.repos_scored >= 1
+    assert result.top_picks and all(p.deterministic for p in result.top_picks)
+    assert all(p.game_plan is not None for p in result.top_picks)
+
+
+def test_practice_repo_classifier_flags_practice_and_sandbox_repos_only():
+    for name in (
+        "firstcontributions/first-contributions",
+        "acme/first-pr",
+        "acme/make-a-pull-request",
+        "acme/open_source_issue_contribution",
+        "acme/hacktoberfest-practice",
+        "acme/beginner-code",
+    ):
+        assert practice_repo_reason(repo_meta(name)) == "practice_repo", name
+
+    def with_meta(**update):
+        return repo_meta("acme/toolkit").model_copy(update=update)
+
+    assert practice_repo_reason(
+        with_meta(description="Practice the open-source workflow by fixing planted bugs.")
+    ) == "practice_repo"
+    assert practice_repo_reason(
+        with_meta(description="A sandbox repo for learning how to make a pull request.")
+    ) == "practice_repo"
+    assert practice_repo_reason(
+        with_meta(description="Demo project", topics=["first-contributions"])
+    ) == "practice_repo"
+
+    legitimate = (
+        with_meta(
+            description="A fast Python CLI toolkit with good first issues for new contributors.",
+            topics=["cli", "good-first-issue", "beginner-friendly", "hacktoberfest"],
+        ),
+        with_meta(
+            description="Open-source web framework. Contributions welcome, including first contributions.",
+            topics=["web", "help-wanted"],
+        ),
+        with_meta(description="A modern Git client for Windows.", topics=["git", "windows"]),
+    )
+    for repo in legitimate:
+        assert practice_repo_reason(repo) is None, repo.description
+
+
+def test_practice_repos_are_penalized_in_deterministic_priority_and_score():
+    legit = repo_meta("acme/toolkit", stars=200)
+    practice = legit.model_copy(
+        update={"description": "Practice the open-source workflow with planted bugs."}
+    )
+    signals = RepoSignals(
+        open_prs=5,
+        maintainer_speed="unknown",
+        commits_last_30d=3,
+        has_contributing=True,
+    )
+    profile = Profile(skills=["Python"])
+
+    assert deterministic_repo_fit_score(practice, signals, profile) <= (
+        deterministic_repo_fit_score(legit, signals, profile) - 25
+    )
+    assert discovery_priority(practice, profile=profile) <= (
+        discovery_priority(legit, profile=profile) - 50
+    )
+
+
+async def test_practice_repos_filtered_by_default_and_allowed_on_opt_in():
+    practice_name = "firstcontributions/first-contributions"
+    main_query = 'is:issue is:open label:"good first issue" language:Python'
+
+    pipeline, gh, _llm, _storage, _settings = build_scenario()
+    pipeline.web_provider = None
+    wire_repo(gh, practice_name, stars=120)
+    gh.repos[practice_name] = gh.repos[practice_name].model_copy(
+        update={
+            "description": "Practice the open-source workflow with planted bugs.",
+            "topics": ["first-contributions"],
+        }
+    )
+    gh.query_issues = {main_query: [issue(practice_name, 9), issue("acme/alpha", 1)]}
+
+    default_result = await pipeline.run_scan("scan-practice-off", ProfileRequest(skills=["Python"]))
+    assert [r.repo.full_name for r in default_result.repos] == ["acme/alpha"]
+    assert default_result.stats.rejection_counts.get("practice_repo", 0) >= 1
+    assert default_result.stats.issues_passed_filters == 1
+
+    pipeline2, gh2, _llm2, _storage2, _settings2 = build_scenario()
+    pipeline2.web_provider = None
+    wire_repo(gh2, practice_name, stars=120)
+    gh2.repos[practice_name] = gh2.repos[practice_name].model_copy(
+        update={
+            "description": "Practice the open-source workflow with planted bugs.",
+            "topics": ["first-contributions"],
+        }
+    )
+    gh2.query_issues = {main_query: [issue(practice_name, 9), issue("acme/alpha", 1)]}
+
+    opt_in = await pipeline2.run_scan(
+        "scan-practice-on",
+        ProfileRequest(skills=["Python"], include_practice_repos=True),
+    )
+    assert {r.repo.full_name for r in opt_in.repos} == {practice_name, "acme/alpha"}
+    assert opt_in.stats.issues_passed_filters == 2
+    assert opt_in.stats.rejection_counts == {}
+
+
+async def test_default_scan_caps_return_many_repos_and_issues():
+    gh = FakeGitHub()
+    main_query = 'is:issue is:open label:"good first issue" language:Python'
+    all_issues = []
+    for i in range(14):
+        name = f"org/project-{i}"
+        wire_repo(gh, name, stars=100 + i)
+        for number in range(1, 4):
+            all_issues.append(issue(name, number))
+    gh.query_issues = {main_query: all_issues}
+
+    settings = Settings(_env_file=None)
+    assert settings.max_repos_per_scan >= 12
+    assert settings.max_repos_checked_per_scan >= settings.max_repos_per_scan
+    assert settings.max_issues_per_scan >= 25
+    assert settings.max_issues_per_repo >= 3
+
+    pipeline = Pipeline(settings, github=gh, llm=FakeLLM(scores={1: 85, 2: 75, 3: 65}))
+    result = await pipeline.run_scan("scan-wide", ProfileRequest(skills=["Python"]))
+
+    assert 10 <= len(result.repos) <= 15
+    total_issues = sum(len(repo.issues) for repo in result.repos)
+    assert 25 <= total_issues <= 40
+    assert total_issues == 40  # 14 repos * 3 issues, capped by max_issues_per_scan
+    assert len(result.repos) >= 10
+    assert result.stats.issues_passed_filters == 42
+
+
+class RejectingSearchGitHub(FakeGitHub):
+    def __init__(self):
+        super().__init__()
+        self.rejected_search_calls: list[str] = []
+
+    async def search_issues(self, query, per_page=30, sort="updated"):
+        self.rejected_search_calls.append("issue")
+        raise GitHubError("GitHub returned 422 for /search/issues: Validation Failed", status_code=422)
+
+    async def search_repositories(self, query, per_page=30, sort="updated"):
+        self.rejected_search_calls.append("repo")
+        raise GitHubError("GitHub returned 422 for /search/repositories: Validation Failed", status_code=422)
+
+
+async def test_pipeline_ignores_github_422_search_validation_quietly():
+    gh = RejectingSearchGitHub()
+    llm = FakeLLM(repo_queries=["language:Python"])
+    pipeline = Pipeline(make_settings(), github=gh, llm=llm)
+    pipeline.web_provider = None
+
+    result = await pipeline.run_scan("scan-422", ProfileRequest(skills=["Python"]))
+
+    assert sorted(gh.rejected_search_calls) == ["issue", "repo"]
+    assert result.stats.discovered_issues == 0
+    assert result.repos == []
+    assert result.warnings == []
+
+
+def test_repeat_contributor_boost_applies_only_to_done_repos():
+    repo = repo_meta("acme/alpha", stars=200)
+    profile = Profile(skills=["Python"], languages={"Python": 1.0})
+    done = ["ACME/Alpha"]  # case-insensitive normalization
+    assert repeat_contributor_boost(repo, done) == REPEAT_CONTRIBUTOR_BOOST
+    assert repeat_contributor_boost(repo, ["other/repo"]) == 0
+
+    assert discovery_priority(repo, profile=profile, done_repos=done) == (
+        discovery_priority(repo, profile=profile) + REPEAT_CONTRIBUTOR_BOOST
+    )
+
+    signals = RepoSignals(
+        open_prs=4,
+        closed_prs_sampled=10,
+        merged_prs_sampled=8,
+        outside_merged_prs=6,
+        median_merge_hours=18.0,
+        maintainer_speed="fast",
+        first_time_friendliness=0.75,
+        commits_last_30d=14,
+        has_contributing=True,
+        has_ci=True,
+        has_tests=True,
+    )
+    base = deterministic_repo_fit_score(repo, signals, profile, now=NOW)
+    assert deterministic_repo_fit_score(repo, signals, profile, now=NOW, repeat_contributor=True) == min(100, base + 6)
+
+
+def test_issue_friction_penalty_penalizes_platform_mismatch_and_heavy_setup():
+    profile = Profile(skills=["Python"], languages={"Python": 1.0})
+    repo = repo_meta("acme/tool", stars=200)
+    signals = RepoSignals(
+        open_prs=3,
+        median_merge_hours=12.0,
+        maintainer_speed="fast",
+        first_time_friendliness=0.8,
+        commits_last_30d=12,
+        has_contributing=True,
+        has_ci=True,
+        has_tests=True,
+    )
+    direct = issue(
+        "acme/tool",
+        1,
+        title="Fix CSV parser skipping empty rows",
+        body="Steps to reproduce: parse 'a,,b'. Expected three columns; actual two.",
+    )
+    heavy = issue(
+        "acme/tool",
+        2,
+        title="Windows installer crashes on .exe startup inside Docker with Postgres and Kubernetes",
+        body="Steps to reproduce: run the Windows .exe container against Postgres on Kubernetes.",
+    )
+
+    direct_penalty, direct_flags = issue_friction_penalty(direct, profile, now=NOW)
+    heavy_penalty, heavy_flags = issue_friction_penalty(heavy, profile, now=NOW)
+    assert direct_penalty == 0 and direct_flags == []
+    assert 1 <= heavy_penalty <= 15
+    assert any("Platform-specific" in flag for flag in heavy_flags)
+    assert any("Docker" in flag for flag in heavy_flags)
+    assert deterministic_issue_fit_score(direct, repo, signals, profile, now=NOW) > (
+        deterministic_issue_fit_score(heavy, repo, signals, profile, now=NOW)
+    )
+    triage = deterministic_triage(heavy, repo, signals, profile, now=NOW)
+    assert any("Platform-specific" in flag for flag in triage.red_flags)
+
+
+def test_ci_workflow_and_test_suite_detection():
+    tree = [".github/workflows/ci.yml", "src/app.py", "tests/test_app.py", "README.md"]
+    assert detect_ci_workflows(tree) == [".github/workflows/ci.yml"]
+    assert detect_ci_workflows([".circleci/config.yml", "src/app.py"]) == [".circleci/config.yml"]
+    assert detect_ci_workflows(["src/app.py", "README.md"]) == []
+    assert detect_has_tests(tree) is True
+    assert detect_has_tests(["src/app.py", "README.md"]) is False
+    assert detect_has_tests(["src/app.py"], {"package.json": '{"scripts":{"test":"vitest run"}}'}) is True
+    assert detect_has_tests(
+        ["src/app.py"],
+        {"package.json": '{"scripts":{"test":"echo \\"no test specified\\" && exit 1"}}'},
+    ) is False
+    assert detect_has_tests(
+        ["src/app.py"],
+        {"pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'},
+    ) is True
 
 
 # ---------------------------------------------------------------------------

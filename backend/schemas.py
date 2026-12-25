@@ -2,14 +2,46 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any, Literal
+from urllib.parse import unquote, urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def normalize_repo_ref(value: str) -> str:
+    """Normalize ``owner/repo`` or a GitHub repository URL to ``owner/repo``."""
+    text = " ".join(str(value or "").split()).strip()
+    if not text:
+        raise ValueError("Enter a GitHub repository as owner/repo or a GitHub URL.")
+    if "://" in text:
+        parsed = urlparse(text)
+        if parsed.netloc.lower() not in {"github.com", "www.github.com"}:
+            raise ValueError("Only github.com repository URLs are supported.")
+        parts = [unquote(part) for part in parsed.path.split("/") if part]
+    else:
+        lowered = text.lower()
+        if lowered.startswith("github.com/") or lowered.startswith("www.github.com/"):
+            text = text.split("/", 1)[1]
+        text = text.split("?", 1)[0].split("#", 1)[0]
+        parts = [unquote(part) for part in text.strip("/").split("/") if part]
+    if len(parts) < 2:
+        raise ValueError("Enter a GitHub repository as owner/repo or a GitHub URL.")
+    owner, repo = parts[0], parts[1]
+    if repo.lower().endswith(".git"):
+        repo = repo[:-4]
+    if not owner or not repo or owner in {".", ".."} or repo in {".", ".."}:
+        raise ValueError("Enter a valid GitHub owner/repo.")
+    if not _REPO_SEGMENT_RE.match(owner) or not _REPO_SEGMENT_RE.match(repo):
+        raise ValueError("Enter a valid GitHub owner/repo (letters, digits, '.', '_' or '-').")
+    return f"{owner}/{repo}"
 
 
 # ---------------------------------------------------------------------------
@@ -26,6 +58,9 @@ class ProfileRequest(BaseModel):
     # Skip low-value busywork (translations, typos, docs wording, version bumps,
     # meta tickets) unless the contributor explicitly opts in.
     include_busywork: bool = False
+    # Skip practice/tutorial/sandbox repos (first-contributions, planted bugs,
+    # Hacktoberfest practice) by default unless explicitly requested.
+    include_practice_repos: bool = False
     # Optional star ceiling for discovery. Mega-repos (>= 20k stars) are excluded
     # unless include_mega_repos is explicitly enabled.
     max_stars: int | None = Field(default=None, ge=1, le=1_000_000)
@@ -142,6 +177,8 @@ class RepoSignals(BaseModel):
     first_time_friendliness: float | None = Field(default=None, ge=0, le=1)
     commits_last_30d: int | None = None
     has_contributing: bool = False
+    has_ci: bool = False
+    has_tests: bool = False
     open_beginner_issues_count: int = 0
 
 
@@ -266,6 +303,138 @@ class GamePlan(BaseModel):
     files_to_read: list[str] = Field(default_factory=list)
 
 
+TestabilityLabel = Literal["high", "medium", "low"]
+InspectorOpportunityCategory = Literal["ci", "tests", "docs", "code", "dx"]
+CiStatus = Literal["passing", "failing", "running", "configured", "none", "unknown"]
+
+
+def _normalize_effort_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _EFFORT_ALIASES.get(value.strip().lower(), value.strip())
+    return value
+
+
+def _string_list(value: Any) -> Any:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        lines = [line.strip(" -•\t") for line in value.splitlines() if line.strip()]
+        return lines or [value.strip()] if value.strip() else []
+    return value
+
+
+class InspectorOpportunity(BaseModel):
+    """One proactive, unfiled PR opportunity proposed for an inspected repo."""
+
+    title: str = Field(min_length=1)
+    category: InspectorOpportunityCategory
+    evidence: str = Field(min_length=1)
+    evidence_path: str | None = None
+    effort: Effort = "1-3h"
+    why_mergeable: str = Field(min_length=1)
+    proposed_pr_steps: list[str] = Field(default_factory=list)
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _normalize_category(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            key = value.strip().lower().replace("-", "_").replace(" ", "_")
+            aliases = {
+                "documentation": "docs", "doc": "docs", "readme": "docs",
+                "testing": "tests", "test": "tests",
+                "developer_experience": "dx", "devx": "dx", "tooling": "dx",
+                "ci_cd": "ci", "cicd": "ci", "workflow": "ci",
+                "bug": "code", "feature": "code", "refactor": "code",
+            }
+            return aliases.get(key, key)
+        return value
+
+    @field_validator("effort", mode="before")
+    @classmethod
+    def _normalize_effort(cls, value: Any) -> Any:
+        return _normalize_effort_value(value)
+
+    @field_validator("proposed_pr_steps", mode="before")
+    @classmethod
+    def _clean_steps(cls, value: Any) -> Any:
+        steps = _string_list(value)
+        return [str(step).strip() for step in steps if str(step).strip()] if isinstance(steps, list) else steps
+
+    @field_validator(
+        "title", "evidence", "evidence_path", "why_mergeable", mode="before"
+    )
+    @classmethod
+    def _clean_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return " ".join(value.split())
+        return value
+
+
+class InspectorIssueAnalysis(BaseModel):
+    """AI analysis of one open issue returned by the inspector prompt."""
+
+    number: int = Field(ge=1)
+    fit_score: int = Field(ge=0, le=100)
+    summary: str = Field(min_length=1)
+    testability: TestabilityLabel = "medium"
+    testability_reason: str = ""
+    estimated_effort: Effort = "1-3h"
+    red_flags: list[str] = Field(default_factory=list)
+    steps_markdown: str = ""
+    files_to_read: list[str] = Field(default_factory=list)
+
+    @field_validator("fit_score", mode="before")
+    @classmethod
+    def _coerce_score(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            text = value.strip()
+            if text.endswith("/100"):
+                text = text[:-4].strip()
+            value = text
+        if isinstance(value, float):
+            return int(round(value))
+        return value
+
+    @field_validator("testability", mode="before")
+    @classmethod
+    def _normalize_testability(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            key = value.strip().lower()
+            if key.startswith("high"):
+                return "high"
+            if key.startswith("med"):
+                return "medium"
+            if key.startswith("low"):
+                return "low"
+        return value
+
+    @field_validator("estimated_effort", mode="before")
+    @classmethod
+    def _normalize_effort(cls, value: Any) -> Any:
+        return _normalize_effort_value(value)
+
+    @field_validator("red_flags", "files_to_read", mode="before")
+    @classmethod
+    def _clean_lists(cls, value: Any) -> Any:
+        return _string_list(value)
+
+    @field_validator("summary", "testability_reason", "steps_markdown", mode="before")
+    @classmethod
+    def _clean_text(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        if isinstance(value, list):
+            return "\n".join(str(item) for item in value)
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class InspectorAIResult(BaseModel):
+    issues: list[InspectorIssueAnalysis] = Field(default_factory=list)
+    opportunities: list[InspectorOpportunity] = Field(default_factory=list)
+
+
 class RepoScore(BaseModel):
     """LLM judgment of a repository as a place to contribute."""
 
@@ -314,6 +483,13 @@ class RankedIssue(BaseModel):
     red_flags: list[str] = Field(default_factory=list)
     game_plan: GamePlan | None = None
     health: FilterResult | None = None
+
+
+class InspectedIssue(RankedIssue):
+    """An inspected open issue with repo-inspection-specific testability notes."""
+
+    testability: TestabilityLabel = "medium"
+    testability_reason: str = ""
 
 
 class RankedRepo(BaseModel):
@@ -370,6 +546,51 @@ class LLMTrace(BaseModel):
     status: Literal["ok", "error"] = "ok"
     error: str | None = None
     timestamp: datetime = Field(default_factory=utcnow)
+
+
+class RepoInspectRequest(BaseModel):
+    """Input for POST /repos/inspect (owner/repo or a GitHub repository URL)."""
+
+    repo: str = Field(min_length=3, max_length=300)
+    max_issues: int = Field(default=8, ge=1, le=30)
+    include_ai_ideas: bool = True
+
+    @field_validator("repo")
+    @classmethod
+    def _normalize_repo(cls, value: str) -> str:
+        return normalize_repo_ref(value)
+
+
+class RepoInspectResult(BaseModel):
+    """Repository health, ranked open issues, and proactive PR opportunities."""
+
+    repo: RepoMeta
+    inspected_at: datetime = Field(default_factory=utcnow)
+    mode: Literal["ai", "deterministic"] = "deterministic"
+    mode_reason: str | None = None
+    languages: dict[str, int] = Field(default_factory=dict)
+    stack: list[str] = Field(default_factory=list)
+    license: str | None = None
+    last_pushed_at: datetime | None = None
+    open_prs: int | None = None
+    maintainer_speed: SpeedLabel = "unknown"
+    median_merge_hours: float | None = None
+    first_time_friendliness: float | None = None
+    closed_prs_sampled: int = 0
+    merged_prs_sampled: int = 0
+    outside_merged_prs: int = 0
+    commits_last_30d: int | None = None
+    ci_status: CiStatus = "unknown"
+    ci_workflows: list[str] = Field(default_factory=list)
+    has_contributing: bool = False
+    contributing_path: str | None = None
+    has_tests: bool = False
+    top_level_tree: list[str] = Field(default_factory=list)
+    hidden_by_feedback: int = 0
+    issues: list[InspectedIssue] = Field(default_factory=list)
+    opportunities: list[InspectorOpportunity] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    trace: list[LLMTrace] = Field(default_factory=list)
 
 
 class ScanStats(BaseModel):

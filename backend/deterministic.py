@@ -9,11 +9,13 @@ repo signals already collected by the pipeline.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 
 from .repo_policy import (
     MEGA_REPO_THRESHOLD,
     SWEET_SPOT_MAX_STARS,
     humanize_hours,
+    practice_repo_reason,
     profile_fit_points,
 )
 from .schemas import (
@@ -53,6 +55,7 @@ def deterministic_repo_fit_score(
     *,
     now: datetime | None = None,
     max_open_prs: int = 100,
+    repeat_contributor: bool = False,
 ) -> int:
     """Fit score in 0..100 derived only from repo metadata and PR signals.
 
@@ -114,6 +117,10 @@ def deterministic_repo_fit_score(
             score -= 3
     if signals.has_contributing:
         score += 2
+    if signals.has_ci:
+        score += 2
+    if signals.has_tests:
+        score += 3
 
     if repo.stars >= MEGA_REPO_THRESHOLD:
         score -= 8
@@ -126,7 +133,99 @@ def deterministic_repo_fit_score(
 
     profile_points = max(0, profile_fit_points(repo, profile))
     score += int(round(profile_points * 0.25))
+    if practice_repo_reason(repo):
+        score -= 35
+    if repeat_contributor:
+        score += 6
     return max(0, min(100, score))
+
+
+# Platform-specific and heavy-setup issue text.  These are penalized when the
+# contributor's profile does not mention that environment, so a Windows-only
+# bug or a Docker/database-heavy task doesn't outrank a directly testable one.
+_PLATFORM_HINTS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Windows", re.compile(r"\bwindows\b|\bwin32\b|\bwin64\b|\bpowershell\b|\.exe\b", re.IGNORECASE)),
+    ("macOS", re.compile(r"\bmac\s?os\b|\bosx\b|\bxcode\b|\bapple silicon\b", re.IGNORECASE)),
+    ("iOS", re.compile(r"(?<![a-z])ios(?![a-z])|\biphone\b|\bipad\b|\bswiftui\b|\bapp store\b", re.IGNORECASE)),
+    ("Android", re.compile(r"\bandroid\b|\bplay store\b|\bgradle\b", re.IGNORECASE)),
+    ("mobile", re.compile(r"\breact native\b|\bflutter\b|\bmobile app\b", re.IGNORECASE)),
+    ("Linux", re.compile(r"\blinux\b|\bubuntu\b|\bdebian\b|\bfedora\b", re.IGNORECASE)),
+)
+_HEAVY_FRICTION_HINTS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Needs Docker/container environment", re.compile(r"\bdocker(?:[- ]compose)?\b|\bcontainers?\b|\bcontainerized\b", re.IGNORECASE)),
+    ("Needs Kubernetes", re.compile(r"\bkubernetes\b|\bk8s\b|\bhelm chart\b", re.IGNORECASE)),
+    ("Involves a database service", re.compile(r"\bpostgres(?:ql)?\b|\bmysql\b|\bmongodb\b|\bredis\b|\bdatabase migration\b|\bschema migration\b", re.IGNORECASE)),
+    ("Needs GPU/ML runtime", re.compile(r"\bgpu\b|\bcuda\b|\btensorflow\b|\bpytorch\b", re.IGNORECASE)),
+    ("Needs cloud infrastructure", re.compile(r"\bterraform\b|\baws\b|\bazure\b|\bgcp\b|\bcloudformation\b", re.IGNORECASE)),
+    ("Low-level/native toolchain work", re.compile(r"\belectron\b|\bnative module\b|\bwasm\b|\bwebassembly\b|\bllvm\b|\bkernel\b", re.IGNORECASE)),
+    ("Heavy monorepo/dev environment", re.compile(r"\bmonorepo\b|\bdevcontainer\b|\bworkspace setup\b", re.IGNORECASE)),
+)
+_OPEN_ENDED_RE = re.compile(
+    r"\b(?:rfc|proposal|brainstorm|design doc|needs? design|architecture|rewrite|redesign|large refactor)\b",
+    re.IGNORECASE,
+)
+_STALE_ISSUE_DAYS = 120
+
+
+def _profile_hint_text(profile: Profile | None) -> str:
+    if profile is None:
+        return ""
+    parts = [*profile.skills, profile.niche or "", *profile.domains, *profile.domain_topics]
+    return " ".join(part for part in parts if part).lower()
+
+
+def issue_friction_penalty(
+    issue: IssueCandidate,
+    profile: Profile | None,
+    *,
+    now: datetime | None = None,
+) -> tuple[int, list[str]]:
+    """Return ``(penalty, red_flags)`` for platform mismatch and setup friction.
+
+    The penalty is capped at 15 points so a real, high-impact issue in a
+    platform-specific project can still rank when nothing else matches.
+    """
+    now = now or utcnow()
+    text = f"{issue.title}\n{issue.body}\n{' '.join(issue.labels or [])}"
+    profile_text = _profile_hint_text(profile)
+    penalty = 0
+    flags: list[str] = []
+
+    platform_labels: list[str] = []
+    for label, pattern in _PLATFORM_HINTS:
+        if pattern.search(text) and not pattern.search(profile_text):
+            platform_labels.append(label)
+    if platform_labels:
+        # Collapse mobile sub-platforms into one penalty/flag.
+        normalized = sorted(
+            {"mobile" if label in {"iOS", "Android", "mobile"} else label for label in platform_labels}
+        )
+        penalty += min(10, 5 * len(normalized))
+        flags.append(f"Platform-specific setup ({', '.join(normalized)}) may not match your environment")
+
+    heavy_hits = 0
+    for label, pattern in _HEAVY_FRICTION_HINTS:
+        if pattern.search(text) and not pattern.search(profile_text):
+            heavy_hits += 1
+            if label not in flags:
+                flags.append(label)
+            penalty += 2
+            if heavy_hits >= 2:
+                break
+    if _OPEN_ENDED_RE.search(text):
+        penalty += 3
+        flags.append("Open-ended design or large refactor")
+
+    updated_days = _days_since(issue.updated_at, now)
+    if updated_days is not None and updated_days > _STALE_ISSUE_DAYS:
+        penalty += 5
+        flags.append("Stale issue — no updates for 120+ days")
+    elif updated_days is None:
+        created_days = _days_since(issue.created_at, now)
+        if created_days is not None and created_days > _STALE_ISSUE_DAYS * 2:
+            penalty += 3
+            flags.append("Stale issue — no recent update timestamp")
+    return min(15, penalty), flags
 
 
 def deterministic_issue_match_points(issue: IssueCandidate, repo: RepoMeta, profile: Profile | None, *, now: datetime) -> int:
@@ -161,6 +260,8 @@ def deterministic_issue_match_points(issue: IssueCandidate, repo: RepoMeta, prof
         points += 3
     elif updated_days is not None and updated_days <= 30:
         points += 1
+    friction, _flags = issue_friction_penalty(issue, profile, now=now)
+    points -= friction
     return max(0, min(20, points))
 
 
@@ -248,12 +349,13 @@ def deterministic_triage(
         for skill in profile.skills[:2]:
             if skill.lower() not in {item.lower() for item in skills}:
                 skills.append(skill)
+    _friction_points, friction_flags = issue_friction_penalty(issue, profile, now=now)
     return TriageResult(
         fit_score=fit_score,
         summary=summary,
         skills_needed=skills,
         estimated_effort=_effort_for(issue),
-        red_flags=_red_flags(repo, signals, now=now, max_open_prs=max_open_prs),
+        red_flags=_red_flags(repo, signals, now=now, max_open_prs=max_open_prs) + friction_flags,
     )
 
 

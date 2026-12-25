@@ -158,6 +158,65 @@ export interface LLMTrace {
 
 export type ScanMode = "ai" | "hybrid" | "deterministic";
 
+// ---------------------------------------------------------------------------
+// Repository Inspector (POST /repos/inspect)
+// ---------------------------------------------------------------------------
+export type InspectorMode = "ai" | "deterministic";
+export type CiStatus = "passing" | "failing" | "running" | "configured" | "none" | "unknown";
+export type TestabilityLabel = "high" | "medium" | "low";
+export type InspectorOpportunityCategory = "ci" | "tests" | "docs" | "code" | "dx";
+
+export interface InspectedIssue extends RankedIssue {
+  testability: TestabilityLabel;
+  testability_reason: string;
+}
+
+export interface InspectorOpportunity {
+  title: string;
+  category: InspectorOpportunityCategory;
+  evidence: string;
+  evidence_path: string | null;
+  effort: Effort;
+  why_mergeable: string;
+  proposed_pr_steps: string[];
+}
+
+export interface RepoInspectRequest {
+  repo: string;
+  max_issues?: number;
+  include_ai_ideas?: boolean;
+}
+
+export interface RepoInspectResult {
+  repo: RepoMeta;
+  inspected_at: string;
+  mode: InspectorMode;
+  mode_reason: string | null;
+  languages: Record<string, number>;
+  stack: string[];
+  license: string | null;
+  last_pushed_at: string | null;
+  open_prs: number | null;
+  maintainer_speed: SpeedLabel;
+  median_merge_hours: number | null;
+  first_time_friendliness: number | null;
+  closed_prs_sampled: number;
+  merged_prs_sampled: number;
+  outside_merged_prs: number;
+  commits_last_30d: number | null;
+  ci_status: CiStatus;
+  ci_workflows: string[];
+  has_contributing: boolean;
+  contributing_path: string | null;
+  has_tests: boolean;
+  top_level_tree: string[];
+  hidden_by_feedback: number;
+  issues: InspectedIssue[];
+  opportunities: InspectorOpportunity[];
+  warnings: string[];
+  trace: LLMTrace[];
+}
+
 export interface ScanResult {
   scan_id: string;
   created_at: string;
@@ -265,6 +324,7 @@ export interface ScanRequest {
   skills: string[];
   niche?: string | null;
   include_busywork?: boolean;
+  include_practice_repos?: boolean;
   max_stars?: number | null;
   include_mega_repos?: boolean;
 }

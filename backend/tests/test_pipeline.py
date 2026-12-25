@@ -371,7 +371,7 @@ async def test_second_run_reuses_repo_cache():
     await pipeline.run_scan("scan-1", ProfileRequest(skills=["Python"]))
     assert len(gh.repo_calls) == 4
     assert len(gh.docs_calls) == 4
-    assert len(gh.tree_calls) == 2
+    assert len(gh.tree_calls) == 4
 
     assert len(gh.closed_pr_calls) == 4 and len(gh.commit_calls) == 4 and len(gh.open_pr_calls) == 4
     assert len(gh.beginner_calls) == 4
@@ -384,7 +384,8 @@ async def test_second_run_reuses_repo_cache():
     assert len(gh.commit_calls) == 4
     assert len(gh.open_pr_calls) == 4
     assert len(gh.beginner_calls) == 4
-    # Timelines and file trees are not cached (freshness/accuracy matters there).
+    # File trees are cached with repo context now (needed for CI/test scoring),
+    # so the second run does not refetch them.
     assert len(gh.tree_calls) == 4
 
 
@@ -772,7 +773,7 @@ async def test_repo_scoring_failure_falls_back_to_heuristic_without_aborting_sca
     fallback = next(r for r in result.top_repos if r.full_name == "acme/alpha")
     assert fallback.why_contribute
     assert "acme/alpha" in fallback.why_contribute and "stars" in fallback.why_contribute
-    assert fallback.repo_fit_score == 71  # neutral 55 + deterministic signals (16)
+    assert fallback.repo_fit_score == 73  # neutral 55 + deterministic signals (18 incl. test suite)
     scored_events = {e.data["repo_full_name"]: e for e in events if e.type == "repo_scored"}
     assert scored_events["acme/alpha"].data["fallback"] is True
     assert scored_events["web/underrated"].data["fallback"] is False

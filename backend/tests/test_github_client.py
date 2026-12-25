@@ -105,17 +105,36 @@ async def test_search_issues_logs_nonzero_total_count_and_repository_search(capl
     assert any("repository search status=200 total_count=7 returned=1" in m for m in messages)
 
 
-async def test_search_issues_logs_http_error_status(caplog):
+async def test_search_validation_errors_return_empty_quietly(caplog, capsys):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(422, json={"message": "Validation Failed"})
 
     caplog.set_level(logging.INFO, logger="backend.github_client")
     client = make_client(handler)
+    assert await client.search_issues("is:issue is:open label:good first issue") == []
+    assert await client.search_repositories("language:Python pushed:>bad") == []
+    records = [record for record in caplog.records if record.name == "backend.github_client"]
+    messages = [record.getMessage() for record in records]
+    assert any("issue search status=422 total_count=n/a" in m for m in messages)
+    assert any("repository search status=422 total_count=n/a" in m for m in messages)
+    assert all(record.levelno < logging.WARNING for record in records)
+    assert capsys.readouterr().out == ""
+
+
+async def test_search_server_error_still_raises_and_warns(caplog):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"message": "Bad Request"})
+
+    caplog.set_level(logging.INFO, logger="backend.github_client")
+    client = make_client(handler)
     with pytest.raises(GitHubError) as excinfo:
         await client.search_issues("is:issue is:open label:good first issue")
-    assert excinfo.value.status_code == 422
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("issue search status=422 total_count=n/a" in m for m in messages)
+    assert excinfo.value.status_code == 400
+    records = [record for record in caplog.records if record.name == "backend.github_client"]
+    assert any(
+        record.levelno == logging.WARNING and "issue search status=400" in record.getMessage()
+        for record in records
+    )
 
 
 async def test_search_issues_truncates_long_body():

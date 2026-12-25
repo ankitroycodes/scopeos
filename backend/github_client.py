@@ -174,12 +174,14 @@ def _emit_search_log(
     total_count: Any,
     returned: int,
     error: str | None = None,
+    quiet: bool = False,
 ) -> None:
     """Record the raw HTTP status and total_count for one GitHub search call.
 
     Printed (like LLM trace lines) *and* logged so zero-result or rejected
     queries are never silently ignored, even when logging stays at its default
-    level.
+    level.  Validation failures (422) are expected for a malformed LLM query and
+    are logged quietly at info level instead of surfacing a scan warning.
     """
     status_text = "n/a" if status is None else str(status)
     total_text = "n/a" if total_count is None else str(total_count)
@@ -189,6 +191,9 @@ def _emit_search_log(
     )
     if error:
         line += f" error={error}"
+    if quiet:
+        logger.info("%s", line)
+        return
     if error or total_count == 0 or (status is not None and status >= 400):
         logger.warning("%s", line)
     else:
@@ -366,14 +371,19 @@ class GitHubClient:
                 )
                 return issues
             except GitHubError as exc:
+                status_code_exc = getattr(exc, "status_code", None)
+                validation = status_code_exc == 422
                 _emit_search_log(
                     "issue",
                     query,
-                    status=getattr(exc, "status_code", None),
+                    status=status_code_exc,
                     total_count=None,
-                    returned=0,
+                    returned=len(issues),
                     error=str(exc),
+                    quiet=validation,
                 )
+                if validation:
+                    return issues
                 raise
             data = resp.json()
             if not isinstance(data, dict):
@@ -434,14 +444,19 @@ class GitHubClient:
                 )
                 return repos
             except GitHubError as exc:
+                status_code_exc = getattr(exc, "status_code", None)
+                validation = status_code_exc == 422
                 _emit_search_log(
                     "repository",
                     query,
-                    status=getattr(exc, "status_code", None),
+                    status=status_code_exc,
                     total_count=None,
-                    returned=0,
+                    returned=len(repos),
                     error=str(exc),
+                    quiet=validation,
                 )
+                if validation:
+                    return repos
                 raise
             data = resp.json()
             if not isinstance(data, dict):
@@ -514,6 +529,78 @@ class GitHubClient:
             return []
         issues = [item for item in data if "pull_request" not in item]
         return issues[:limit]
+
+    async def get_open_issues(self, full_name: str, *, limit: int = 30) -> list[IssueCandidate]:
+        """Fetch up to ``limit`` open issues (pull requests excluded), newest update first."""
+        wanted = max(1, min(100, int(limit)))
+        issues: list[IssueCandidate] = []
+        seen: set[int] = set()
+        max_pages = max(1, min(5, (wanted + 49) // 50 + 1))
+        for page in range(1, max_pages + 1):
+            data = await self._get_json(
+                f"/repos/{full_name}/issues",
+                params={
+                    "state": "open",
+                    "sort": "updated",
+                    "direction": "desc",
+                    "per_page": 100,
+                    "page": page,
+                },
+            )
+            if not isinstance(data, list) or not data:
+                break
+            for raw in data:
+                if not isinstance(raw, dict) or "pull_request" in raw:
+                    continue
+                try:
+                    number = int(raw["number"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if number in seen:
+                    continue
+                seen.add(number)
+                try:
+                    issues.append(map_issue(raw, repo_full_name=full_name))
+                except Exception:
+                    continue
+                if len(issues) >= wanted:
+                    return issues
+            if len(data) < 100:
+                break
+        return issues[:wanted]
+
+    async def get_languages(self, full_name: str) -> dict[str, int]:
+        """Return language byte counts from GitHub's ``/languages`` endpoint."""
+        data = await self._get_json(f"/repos/{full_name}/languages")
+        if not isinstance(data, dict):
+            return {}
+        entries: list[tuple[str, int]] = []
+        for name, value in data.items():
+            if not isinstance(name, str) or not name.strip():
+                continue
+            try:
+                count = int(value)
+            except (TypeError, ValueError):
+                continue
+            if count > 0:
+                entries.append((name, count))
+        entries.sort(key=lambda item: (-item[1], item[0].lower()))
+        return dict(entries)
+
+    async def get_ci_runs(self, full_name: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        """Return the most recent GitHub Actions workflow runs."""
+        data = await self._get_json(
+            f"/repos/{full_name}/actions/runs",
+            params={"per_page": max(1, min(50, limit))},
+        )
+        if not isinstance(data, dict):
+            return []
+        runs = data.get("workflow_runs")
+        if not isinstance(runs, list):
+            return []
+        cleaned = [run for run in runs if isinstance(run, dict)]
+        cleaned.sort(key=lambda run: str(run.get("updated_at") or run.get("created_at") or ""), reverse=True)
+        return cleaned[: max(1, limit)]
 
     async def collect_recent_issue_comments(self, full_name: str, sample_size: int = 5) -> list[list[dict[str, Any]]]:
         """Fetch comments for the most recently updated open issues (repo-level signal)."""

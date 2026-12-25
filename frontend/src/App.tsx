@@ -6,6 +6,7 @@ import HistoryView from "./components/HistoryView";
 import HowItWorks from "./components/HowItWorks";
 import IssueDetail from "./components/IssueDetail";
 import Results, { type ResultTab } from "./components/Results";
+import RepoInspector from "./components/RepoInspector";
 import SavedView from "./components/SavedView";
 import ScanProgress from "./components/ScanProgress";
 import SearchForm, { DEFAULT_FORM_DRAFT, type FormDraft } from "./components/SearchForm";
@@ -20,6 +21,7 @@ import {
   IconPanel,
   IconSearch,
   IconSettings,
+  IconSparkle,
 } from "./components/icons";
 import { issueFeedbackKey, repoFeedbackKey } from "./lib/feedback";
 import { formatDate, getClientId } from "./lib/format";
@@ -37,7 +39,7 @@ import type {
   ScanResult,
 } from "./types";
 
-type View = "discover" | "scanning" | "results" | "issue" | "saved" | "history" | "feedback";
+type View = "discover" | "inspect" | "scanning" | "results" | "issue" | "saved" | "history" | "feedback";
 type IssueOrigin = "results" | "saved" | "feedback";
 
 interface ActiveScan {
@@ -512,6 +514,15 @@ export default function App() {
       run: () => go("discover"),
     },
     {
+      id: "nav-inspect",
+      group: "Pages",
+      label: "Inspect repo",
+      hint: "Health, issues & PR ideas",
+      keywords: "inspect repository repo analyzer audit health unfiled pr ideas",
+      icon: <IconSparkle size={15} />,
+      run: () => go("inspect"),
+    },
+    {
       id: "nav-saved",
       group: "Pages",
       label: "Saved issues",
@@ -601,6 +612,16 @@ export default function App() {
             >
               <IconCompass size={16} />
               <span className="nav-label">Discover</span>
+            </button>
+            <button
+              type="button"
+              className={view === "inspect" ? "on" : ""}
+              aria-current={view === "inspect" ? "page" : undefined}
+              onClick={() => go("inspect")}
+              title="Inspect any GitHub repository"
+            >
+              <IconSparkle size={16} />
+              <span className="nav-label">Inspect repo</span>
             </button>
             <button
               type="button"
@@ -724,6 +745,20 @@ export default function App() {
                 <HowItWorks />
               </div>
             </>
+          )}
+
+          {view === "inspect" && (
+            <RepoInspector
+              clientId={clientId}
+              feedback={feedbackList}
+              feedbackByKey={feedbackByKey}
+              feedbackBusyKey={feedbackBusyKey}
+              onSetFeedback={setIssueFeedback}
+              onRemoveFeedback={removeFeedback}
+              isBookmarked={isBookmarked}
+              onToggleBookmark={toggleBookmark}
+              bookmarkBusyUrl={bookmarkBusyUrl}
+            />
           )}
 
           {view === "scanning" && scan && scan.status !== "done" && (
@@ -861,6 +896,9 @@ export default function App() {
         <footer className="page-foot">
           <button type="button" className="foot-link" onClick={() => go("discover")}>
             Discover
+          </button>
+          <button type="button" className="foot-link" onClick={() => go("inspect")}>
+            Inspect repo
           </button>
           <button type="button" className="foot-link" onClick={() => go("saved")}>
             Saved issues

@@ -22,6 +22,7 @@ from pydantic import BaseModel, ValidationError
 from .config import Settings
 from .prompts import (
     build_game_plan_messages,
+    build_inspector_messages,
     build_query_messages,
     build_repo_score_messages,
     build_triage_messages,
@@ -29,12 +30,15 @@ from .prompts import (
     extract_json_object,
     fallback_query_plan,
     game_plan_schema_hint,
+    inspector_schema_hint,
     repo_score_schema_hint,
     triage_schema_hint,
 )
 from .query_utils import normalize_issue_query
 from .schemas import (
     GamePlan,
+    InspectorAIResult,
+    InspectorOpportunity,
     IssueCandidate,
     LLMStatus,
     LLMTrace,
@@ -110,6 +114,74 @@ class LLMError(RuntimeError):
 
 class LLMValidationError(LLMError):
     """Raised when the model's structured output is still invalid after a repair retry."""
+
+
+_OFFLINE_EXCEPTION_NAMES = frozenset(
+    {
+        "APIConnectionError",
+        "APITimeoutError",
+        "ConnectError",
+        "ConnectTimeout",
+        "ConnectionError",
+        "ConnectionResetError",
+        "ConnectionRefusedError",
+        "NetworkError",
+        "PoolTimeout",
+        "ReadTimeout",
+        "RemoteProtocolError",
+        "TimeoutError",
+        "TimeoutException",
+        "WriteTimeout",
+    }
+)
+_OFFLINE_MESSAGE_FRAGMENTS = (
+    "apiconnectionerror",
+    "apitimeouterror",
+    "connecterror",
+    "connection refused",
+    "connection error",
+    "connection reset",
+    "connection aborted",
+    "connect call failed",
+    "server disconnected",
+    "all connection attempts failed",
+    "timed out",
+    "timeout while",
+    "request timeout",
+    "read timeout",
+    "connect timeout",
+    "network is unreachable",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "getaddrinfo failed",
+    "no route to host",
+    "endpoint unreachable",
+    "ai endpoint offline",
+)
+
+
+def is_offline_error(exc: BaseException | None) -> bool:
+    """True when ``exc`` means the LLM endpoint is unreachable or timed out.
+
+    Validation / malformed-JSON errors are deliberately not treated as offline:
+    those endpoints responded, so other stages can still try the model.
+    """
+    if exc is None:
+        return False
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if not isinstance(current, LLMValidationError):
+            if isinstance(current, (TimeoutError, ConnectionError)):
+                return True
+            if type(current).__name__ in _OFFLINE_EXCEPTION_NAMES:
+                return True
+            message = str(current).lower()
+            if message and any(fragment in message for fragment in _OFFLINE_MESSAGE_FRAGMENTS):
+                return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _status_code(exc: Exception) -> int | None:
@@ -491,6 +563,103 @@ class LLMClient:
             if canonical and canonical not in files:
                 files.append(canonical)
         return GamePlan(steps_markdown=result.steps_markdown.strip(), files_to_read=files[:6])
+
+    async def inspect_repo(
+        self,
+        repo: RepoMeta,
+        issues: list[IssueCandidate],
+        *,
+        context: Any = None,
+        include_ai_ideas: bool = True,
+        max_issues: int | None = None,
+    ) -> InspectorAIResult:
+        """Analyze open issues and propose proactive unfiled PR opportunities."""
+
+        def ctx_value(name: str, default: Any) -> Any:
+            if context is None:
+                return default
+            if isinstance(context, dict):
+                value = context.get(name, default)
+            else:
+                value = getattr(context, name, default)
+            return default if value is None else value
+
+        raw_signals = ctx_value("signals", RepoSignals())
+        signals = (
+            raw_signals
+            if isinstance(raw_signals, RepoSignals)
+            else RepoSignals.model_validate(raw_signals)
+            if isinstance(raw_signals, dict)
+            else RepoSignals()
+        )
+        raw_opps = ctx_value("deterministic_opportunities", [])
+        opportunities: list[InspectorOpportunity] = []
+        for item in raw_opps:
+            if isinstance(item, InspectorOpportunity):
+                opportunities.append(item)
+            elif isinstance(item, dict):
+                try:
+                    opportunities.append(InspectorOpportunity.model_validate(item))
+                except ValidationError:
+                    continue
+        languages = ctx_value("languages", {})
+        if not isinstance(languages, dict):
+            languages = {}
+        stack = ctx_value("stack", [])
+        if not isinstance(stack, list):
+            stack = []
+        tree = ctx_value("tree", [])
+        if not isinstance(tree, list):
+            tree = []
+        docs_snippets = ctx_value("docs_snippets", {})
+        if not isinstance(docs_snippets, dict):
+            docs_snippets = {}
+        manifests = ctx_value("manifests", {})
+        if not isinstance(manifests, dict):
+            manifests = {}
+        ci_workflows = ctx_value("ci_workflows", [])
+        if not isinstance(ci_workflows, list):
+            ci_workflows = []
+        top_level_tree = ctx_value("top_level_tree", [])
+        if not isinstance(top_level_tree, list):
+            top_level_tree = []
+        messages = build_inspector_messages(
+            repo,
+            languages=languages,
+            stack=stack,
+            signals=signals,
+            ci_status=str(ctx_value("ci_status", "unknown")),
+            ci_workflows=ci_workflows,
+            has_contributing=bool(ctx_value("has_contributing", False)),
+            contributing_path=ctx_value("contributing_path", None),
+            has_tests=bool(ctx_value("has_tests", False)),
+            top_level_tree=top_level_tree,
+            tree=tree,
+            docs_snippets=docs_snippets,
+            manifests=manifests,
+            issues=issues,
+            deterministic_opportunities=opportunities,
+            include_ai_ideas=include_ai_ideas,
+            max_issues=max(1, int(max_issues if max_issues is not None else (len(issues) or 1))),
+        )
+        result = await self._structured(
+            messages,
+            InspectorAIResult,
+            inspector_schema_hint(),
+            step="repo_inspect",
+            target=repo.full_name,
+        )
+        assert isinstance(result, InspectorAIResult)
+        # Canonicalize AI-selected files against the real tree, like game_plan.
+        allowed = {path.lower(): path for path in tree}
+        for analysis in result.issues:
+            files: list[str] = []
+            for path in analysis.files_to_read:
+                canonical = allowed.get(str(path).strip().lstrip("./").lower())
+                if canonical and canonical not in files:
+                    files.append(canonical)
+            analysis.files_to_read = files[:6]
+        return result
 
     # ------------------------------------------------------------------
     # Connectivity / preflight

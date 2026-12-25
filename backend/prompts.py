@@ -9,7 +9,18 @@ from typing import Any
 
 from .domains import domain_search_plan
 from .filters import allows_busywork, classify_busywork
-from .schemas import GamePlan, IssueCandidate, Profile, QueryPlan, RepoMeta, RepoScore, RepoSignals, TriageResult
+from .schemas import (
+    GamePlan,
+    InspectorAIResult,
+    InspectorOpportunity,
+    IssueCandidate,
+    Profile,
+    QueryPlan,
+    RepoMeta,
+    RepoScore,
+    RepoSignals,
+    TriageResult,
+)
 
 Message = dict[str, str]
 
@@ -200,10 +211,19 @@ def fallback_query_plan(
         parts.append(updated_clause)
         return " ".join(parts)
 
-    # Build a wider, complementary query mix: niche/topic combos first, then
-    # language variants, then help-wanted/testing/CLI slices.  The slice keeps
-    # the deterministic plan broad even with the small default query budget.
+    # Build a wider, complementary query mix.  Every query is a real slice:
+    # good-first-issue + help-wanted labels, bug/test/ci/docs/cli keyword
+    # facets, and (when present) the contributor's niche keywords/languages.
+    # The mix spreads facets across the available qualifiers so a small query
+    # budget still covers both labels and every facet without duplicate work.
     candidate_queries: list[str] = []
+    facets: list[tuple[str, str]] = [
+        ("good first issue", "bug"),
+        ("help wanted", "testing"),
+        ("good first issue", "docs"),
+        ("help wanted", "ci"),
+        ("good first issue", "cli"),
+    ]
     if has_focus:
         primary = terms.keywords[0] if terms.keywords else terms.topics[0]
         secondary = (
@@ -211,41 +231,42 @@ def fallback_query_plan(
             if len(terms.keywords) > 1
             else (terms.topics[1] if len(terms.topics) > 1 else primary)
         )
-        if qualifiers:
-            candidate_queries.append(issue_query("good first issue", f'{qualifiers[0]} "{primary}"'))
-        candidate_queries.append(issue_query("good first issue", f'"{primary}"'))
+        qual = qualifiers[0] if qualifiers else ""
+        for index, (label, term) in enumerate(facets):
+            focus = f'"{primary}"' if index < 3 else ""
+            extra = " ".join(part for part in (qual, focus, f'"{term}"') if part)
+            candidate_queries.append(issue_query(label, extra))
         if secondary and secondary != primary:
             candidate_queries.append(issue_query("help wanted", f'"{secondary}"'))
-        elif qualifiers:
-            candidate_queries.append(issue_query("help wanted", f'{qualifiers[0]} "{primary}"'))
-        else:
-            candidate_queries.append(issue_query("help wanted", f'"{primary}"'))
-
-    for qualifier in qualifiers[:3]:
-        candidate_queries.append(issue_query("good first issue", qualifier))
-    for keyword in keywords[:2]:
-        candidate_queries.append(issue_query("good first issue", f'"{keyword}"'))
-
-    if qualifiers:
-        candidate_queries.append(issue_query("help wanted", f'{qualifiers[0]} "testing"'))
-        candidate_queries.append(issue_query("help wanted", f'{qualifiers[0]} "cli"'))
-        candidate_queries.append(issue_query("help wanted", qualifiers[0]))
-    elif keywords:
-        candidate_queries.append(issue_query("help wanted", f'"{keywords[0]}" "testing"'))
-        candidate_queries.append(issue_query("help wanted", f'"{keywords[0]}" "cli"'))
-        candidate_queries.append(issue_query("help wanted", f'"{keywords[0]}"'))
+        for qualifier in qualifiers[1:]:
+            candidate_queries.append(issue_query("good first issue", f'{qualifier} "{primary}"'))
     else:
-        candidate_queries.append(issue_query("good first issue", '"testing"'))
-        candidate_queries.append(issue_query("help wanted", '"cli"'))
+        for index, (label, term) in enumerate(facets):
+            if qualifiers:
+                extra = f'{qualifiers[index % len(qualifiers)]} "{term}"'
+            elif keywords:
+                extra = f'"{keywords[index % len(keywords)]}" "{term}"'
+            else:
+                extra = f'"{term}"'
+            candidate_queries.append(issue_query(label, extra))
+        # Additional language variants keep the fallback broad when there are
+        # more qualifiers/keywords than facet slots.
+        for qualifier in qualifiers:
+            candidate_queries.append(issue_query("help wanted", f'{qualifier} "bug"'))
+        for keyword in keywords:
+            candidate_queries.append(issue_query("good first issue", f'"{keyword}" "docs"'))
 
-    candidate_queries.extend(
-        [
-            issue_query("good first issue", '"testing"'),
-            issue_query("help wanted", '"cli"'),
-            issue_query("good first issue"),
-            issue_query("help wanted"),
-        ]
-    )
+    # Extra facets for callers with a larger query budget.
+    extra_anchor = qualifiers[0] if qualifiers else (keywords[0] if keywords else "")
+    if extra_anchor:
+        candidate_queries.append(issue_query("help wanted", f'{extra_anchor} "github-actions"'))
+        candidate_queries.append(issue_query("good first issue", f'{extra_anchor} "test"'))
+    else:
+        candidate_queries.append(issue_query("help wanted", '"github-actions"'))
+        candidate_queries.append(issue_query("good first issue", '"test"'))
+    if has_focus:
+        primary = terms.keywords[0] if terms.keywords else terms.topics[0]
+        candidate_queries.append(issue_query("help wanted", f'"{primary}" "cli"'))
     queries = list(dict.fromkeys(candidate_queries))[:max_queries]
 
     focus = skills[0] if skills else "open source"
@@ -295,8 +316,9 @@ def build_query_messages(profile: Profile, *, now: datetime | None = None) -> li
         "- When a niche/domain is present, make at least one github_query combine the top language with a niche "
         "keyword and at least one use a niche keyword without a language qualifier\n"
         "- Do NOT use repo:, user:, or org: qualifiers\n"
-        "- Vary queries across the user's skills/niche and across both labels; add complementary slices "
-        "such as testing or cli keywords when they fit the contributor's stack\n\n"
+        "- Vary queries across the user's skills/niche and across both labels; cover complementary "
+        "facets such as bug fixes, testing/test, ci/github-actions, cli, and docs across the set "
+        "(not every query needs a keyword — keep a few broad label + language slices)\n\n"
         "Rules for web_queries (2 to 3 strings):\n"
         "- Plain web search queries that would surface newer or underrated open-source projects on GitHub\n"
         "  matching the user's stack and niche, e.g. incl. site:github.com or 'good first issue'\n\n"
@@ -505,6 +527,147 @@ def build_repo_score_messages(
 
 
 # ---------------------------------------------------------------------------
+# 5. Repository inspector (open-issue analysis + proactive PR opportunities)
+# ---------------------------------------------------------------------------
+
+INSPECTOR_SYSTEM = """You inspect ONE GitHub repository for a contributor who wants their next merged pull request.
+You receive repository metadata, health signals, a file tree, docs/manifest snippets, and the current open issues.
+
+Return ONLY a JSON object with this exact shape:
+{
+  "issues": [
+    {
+      "number": <open issue number from the supplied list>,
+      "fit_score": <integer 0-100>,
+      "summary": "<1-2 plain-English sentences: what the issue asks and whether it is worth taking>",
+      "testability": "<high | medium | low>",
+      "testability_reason": "<1 short sentence explaining how a fix could be verified>",
+      "estimated_effort": "<one of: \\"<1h\\", \\"1-3h\\", \\"3-8h\\", \\">1 day\\">",
+      "red_flags": ["<short concrete concern>", "..."],
+      "steps_markdown": "<4-7 numbered markdown steps for a concrete PR: read/understand, locate files, implement, test, open PR>",
+      "files_to_read": ["<path that appears in the supplied tree>", "..."]
+    }
+  ],
+  "opportunities": [
+    {
+      "title": "<concise PR title>",
+      "category": "<ci | tests | docs | code | dx>",
+      "evidence": "<exact, concrete evidence from the supplied tree/docs/manifests/health data>",
+      "evidence_path": "<existing path or null>",
+      "effort": "<one of: \\"<1h\\", \\"1-3h\\", \\"3-8h\\", \\">1 day\\">",
+      "why_mergeable": "<why a maintainer is likely to merge this small PR>",
+      "proposed_pr_steps": ["<step>", "..."]
+    }
+  ]
+}
+
+Rules for issues:
+- Include ONLY issue numbers present in the supplied open-issues list. Analyze up to the requested maximum.
+- Be calibrated (0-39 poor/off-top/trivial, 40-64 decent, 65-79 strong, 80-89 rare high-leverage, 90-100 unicorn).
+- Reward clear scope, real code/tests/docs impact, healthy repo signals, and testability.
+- Red flags must call out stale issues, assignees/claims, missing reproduction details, OS/platform mismatch, or open-ended design/refactor scope when present.
+- testability is about whether the change can be verified with a focused test or clear manual check.
+- steps_markdown must be specific to this issue and repository; reference only files in the supplied tree.
+- If the issue is weak, say so plainly in summary and score it low.
+
+Rules for opportunities:
+- Propose 3-6 proactive, UNFILED pull requests (do not restate an open issue as an opportunity).
+- Prefer low-risk, small, obviously useful PRs: missing CI, missing tests, missing contributor docs, small developer-experience or code-quality improvements.
+- Every opportunity must cite exact evidence from the supplied context (an existing path, a missing path, a manifest field, a workflow gap, or a measured health signal). Never invent files or commands.
+- evidence_path must be an existing path from the supplied tree or null.
+- Vary categories when the evidence supports it: ci, tests, docs, code, dx.
+- If opportunities are not requested, return an empty "opportunities" array.
+- No markdown fences, no commentary, JSON only."""
+
+
+def build_inspector_messages(
+    repo: RepoMeta,
+    *,
+    languages: dict[str, int],
+    stack: list[str],
+    signals: RepoSignals,
+    ci_status: str,
+    ci_workflows: list[str],
+    has_contributing: bool,
+    contributing_path: str | None,
+    has_tests: bool,
+    top_level_tree: list[str],
+    tree: list[str],
+    docs_snippets: dict[str, str],
+    manifests: dict[str, str],
+    issues: list[IssueCandidate],
+    deterministic_opportunities: list[InspectorOpportunity],
+    include_ai_ideas: bool,
+    max_issues: int,
+) -> list[Message]:
+    lang_text = ", ".join(f"{name} {count}" for name, count in list(languages.items())[:6]) or (repo.language or "unknown")
+    docs_text = "\n\n".join(
+        f"--- {name} ---\n{truncate(text, 1800)}" for name, text in docs_snippets.items() if text
+    ) or "(none available)"
+    manifests_text = "\n\n".join(
+        f"--- {name} ---\n{truncate(text, 1400)}" for name, text in manifests.items() if text
+    ) or "(no package.json / pyproject.toml fetched)"
+    issue_lines: list[str] = []
+    for issue in issues[:max_issues]:
+        labels = ", ".join(issue.labels) if issue.labels else "(none)"
+        assignees = ", ".join(issue.assignees) if issue.assignees else "(unassigned)"
+        issue_lines.append(
+            f"- #{issue.number} {issue.title}\n"
+            f"  Labels: {labels} | Assignees: {assignees} | Comments: {issue.comments_count} | "
+            f"Updated: {issue.updated_at.isoformat() if issue.updated_at else 'unknown'}\n"
+            f"  Body: {truncate(issue.body, 1400) or '(empty body)'}"
+        )
+    issues_text = "\n".join(issue_lines) if issue_lines else "(no open issues returned)"
+    fallback_lines = [
+        f"- [{opp.category}] {opp.title} — evidence: {opp.evidence}"
+        for opp in deterministic_opportunities[:6]
+    ]
+    fallback_text = "\n".join(fallback_lines) if fallback_lines else "(none)"
+    user = (
+        f"REPOSITORY: {repo.full_name}\n"
+        f"Description: {repo.description or '(none)'}\n"
+        f"Languages: {lang_text}\nStack: {', '.join(stack) or (repo.language or 'unknown')}\n"
+        f"Stars: {repo.stars} | Forks: {repo.forks} | License: {repo.license or 'unknown'} | "
+        f"Default branch: {repo.default_branch}\n"
+        f"Topics: {', '.join(repo.topics) if repo.topics else '(none)'}\n"
+        f"Last pushed: {repo.pushed_at.isoformat() if repo.pushed_at else 'unknown'}\n\n"
+        f"HEALTH SIGNALS:\n"
+        f"- Open PRs: {signals.open_prs if signals.open_prs is not None else 'unknown'}\n"
+        f"- Maintainer speed: {signals.maintainer_speed} | median merge hours: "
+        f"{signals.median_merge_hours if signals.median_merge_hours is not None else 'unknown'}\n"
+        f"- Closed PRs sampled: {signals.closed_prs_sampled} (merged {signals.merged_prs_sampled}, "
+        f"outside contributors {signals.outside_merged_prs})\n"
+        f"- First-time friendliness: {signals.first_time_friendliness if signals.first_time_friendliness is not None else 'unknown'}\n"
+        f"- Commits last 30d: {signals.commits_last_30d if signals.commits_last_30d is not None else 'unknown'}\n"
+        f"- CI status: {ci_status} | workflows: {', '.join(ci_workflows) or 'none'}\n"
+        f"- Tests detected: {'yes' if has_tests else 'no'}\n"
+        f"- CONTRIBUTING: {'yes' if has_contributing else 'no'}"
+        f"{f' ({contributing_path})' if contributing_path else ''}\n\n"
+        f"TOP-LEVEL TREE:\n{', '.join(top_level_tree) or '(unavailable)'}\n\n"
+        f"FILE TREE (trimmed, {len(tree)} entries):\n"
+        + ("\n".join(tree[:140]) if tree else "(unavailable)")
+        + f"\n\nDOCS:\n{docs_text}\n\nMANIFESTS:\n{manifests_text}\n\n"
+        + (f"OPEN ISSUES ({len(issues[:max_issues])}):\n{issues_text}\n\n")
+        + f"DETERMINISTIC CANDIDATE OPPORTUNITIES (reference only; improve or replace with better evidence):\n{fallback_text}\n\n"
+        + (
+            "Analyze every supplied open issue and propose 3-6 proactive unfiled-PR opportunities."
+            if include_ai_ideas
+            else "Analyze every supplied open issue; do not propose opportunities (return an empty opportunities array)."
+        )
+    )
+    return [{"role": "system", "content": INSPECTOR_SYSTEM}, {"role": "user", "content": user}]
+
+
+def inspector_schema_hint() -> str:
+    return (
+        "issues (array of objects: number, fit_score, summary, testability, testability_reason, "
+        "estimated_effort, red_flags, steps_markdown, files_to_read), "
+        "opportunities (array of objects: title, category, evidence, evidence_path, effort, "
+        "why_mergeable, proposed_pr_steps)"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Validation helpers used by the LLM client's repair loop
 # ---------------------------------------------------------------------------
 
@@ -527,3 +690,7 @@ def repo_score_schema_hint() -> str:
 
 def query_plan_schema_hint() -> str:
     return ", ".join(QueryPlan.model_fields)
+
+
+def inspector_result_schema_hint() -> str:
+    return ", ".join(InspectorAIResult.model_fields)

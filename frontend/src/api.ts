@@ -7,6 +7,8 @@ import type {
   LLMTestRequest,
   LLMTrace,
   RankedIssue,
+  RepoInspectRequest,
+  RepoInspectResult,
   ScanHistoryItem,
   ScanRequest,
   ScanResult,
@@ -114,4 +116,7 @@ export const api = {
     request<ScanResult>(`/scans/${encodeURIComponent(scanId)}`, { clientId }),
   getScanTrace: (scanId: string, clientId: string) =>
     request<LLMTrace[]>(`/scans/${encodeURIComponent(scanId)}/trace`, { clientId }),
+
+  inspectRepo: (body: RepoInspectRequest, clientId: string, signal?: AbortSignal) =>
+    request<RepoInspectResult>("/repos/inspect", { method: "POST", body, clientId, signal }),
 };

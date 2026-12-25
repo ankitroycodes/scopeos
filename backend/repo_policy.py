@@ -70,6 +70,154 @@ def star_filter_reason(
     return None
 
 
+# Practice / tutorial / sandbox repositories exist to rehearse the GitHub
+# workflow (first PR, planted bugs, Hacktoberfest practice) rather than to ship
+# real software.  They are skipped by default so limited scan slots go to real
+# projects, while legitimate repos that merely use "good first issue" labels are
+# untouched.
+_PRACTICE_NAME_RE = re.compile(
+    r"(?:^|[-_.])("
+    r"first[-_.]?contributions?|first[-_.]?prs?|make[-_.]?a[-_.]?pull[-_.]?request|"
+    r"open[-_.]?source[-_.]?issue[-_.]?contributions?|hacktoberfest[-_.]?practice|"
+    r"beginner[-_.]?code|practice[-_.]?(?:repo|repository|git|github|open[-_.]?source)|"
+    r"git(?:hub)?[-_.]?practice|open[-_.]?source[-_.]?practice|contribution[-_.]?practice|"
+    r"pull[-_.]?request[-_.]?practice"
+    r")(?:$|[-_.])",
+    re.IGNORECASE,
+)
+_PRACTICE_TEXT_RE = re.compile(
+    r"(?:"
+    r"\b(?:practice|practicing|practise)\b[^.\n]{0,70}\b(?:open[-_ ]?source|git|github|"
+    r"contribut\w*|pull[-_ ]?requests?|workflow|commits?)\b|"
+    r"\b(?:open[-_ ]?source|git|github|contribut\w*|pull[-_ ]?requests?|hacktoberfest)[-_ ]?practice\b|"
+    r"\bplanted[-_ ]+(?:bugs?|issues?|errors?)\b|"
+    r"\bfirst[-_](?:contributions?|prs?)\b|"
+    r"\bmake[-_ ]+a[-_ ]+pull[-_ ]+request\b|"
+    r"\bmake[-_ ]+(?:your[-_ ]+)?first[-_ ]+(?:pull[-_ ]+request|contributions?|open[-_ ]+source[-_ ]+contributions?)\b|"
+    r"\bopen[-_ ]+source[-_ ]+issue[-_ ]+contributions?\b|"
+    r"\bhacktoberfest[-_ ]+practice\b|"
+    r"\bbeginner[-_ ]+code\b|"
+    r"\b(?:sandbox|practice|tutorial)[-_ ]+(?:repo(?:sitory)?|project)\b[^.\n]{0,50}"
+    r"\b(?:practice|practise|learn|learning|test|experiment|contribut\w*|beginner)\b|"
+    r"\b(?:learn|learning)\b[^.\n]{0,50}\b(?:contribut\w*|open[-_ ]?source|git|github|"
+    r"pull[-_ ]?requests?)\b|"
+    r"\btutorial[-_ ]+(?:repo(?:sitory)?|project)\b"
+    r")",
+    re.IGNORECASE,
+)
+_PRACTICE_TOPICS = frozenset(
+    {
+        "first-contributions",
+        "first-pr",
+        "first-timers",
+        "make-a-pull-request",
+        "open-source-practice",
+        "practice",
+        "practice-repo",
+        "git-practice",
+        "github-practice",
+        "hacktoberfest-practice",
+        "beginner-code",
+        "tutorial-repo",
+        "sandbox-repo",
+    }
+)
+
+
+def practice_repo_reason(repo: RepoMeta) -> str | None:
+    """Return ``"practice_repo"`` for tutorial/practice/sandbox repositories."""
+    name = repo.full_name.rsplit("/", 1)[-1]
+    if _PRACTICE_NAME_RE.search(name):
+        return "practice_repo"
+    topics = {
+        " ".join(topic.strip().lower().replace("_", "-").split())
+        for topic in repo.topics
+        if topic and topic.strip()
+    }
+    if topics & _PRACTICE_TOPICS:
+        return "practice_repo"
+    description = repo.description or ""
+    if description and _PRACTICE_TEXT_RE.search(description):
+        return "practice_repo"
+    return None
+
+
+def is_practice_repo(repo: RepoMeta) -> bool:
+    return practice_repo_reason(repo) is not None
+
+
+# ---------------------------------------------------------------------------
+# CI / test infrastructure detection (pure, from tree + manifests)
+# ---------------------------------------------------------------------------
+
+_CI_FILENAMES = frozenset(
+    {
+        ".travis.yml",
+        ".gitlab-ci.yml",
+        "azure-pipelines.yml",
+        "appveyor.yml",
+        "bitbucket-pipelines.yml",
+        "jenkinsfile",
+        "codecov.yml",
+        ".drone.yml",
+    }
+)
+_TEST_DIR_NAMES = frozenset({"test", "tests", "spec", "specs", "__tests__", "testing", "e2e"})
+_TEST_FILE_SUFFIXES = (
+    "_test.py", "_test.go", "_test.rs", ".test.ts", ".test.tsx", ".test.js",
+    ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx", "test.java",
+    "tests.cs", "_spec.rb",
+)
+
+
+def detect_ci_workflows(tree: Iterable[str]) -> list[str]:
+    """Return CI workflow/config paths discovered in a repository file tree."""
+    workflows: list[str] = []
+    for raw in tree or ():
+        path = str(raw or "").strip("/")
+        if not path:
+            continue
+        lower = path.lower()
+        base = lower.rsplit("/", 1)[-1]
+        is_workflow = lower.startswith(".github/workflows/") and lower.endswith((".yml", ".yaml"))
+        is_ci_file = (
+            base in _CI_FILENAMES
+            or lower.startswith(".circleci/")
+            or lower.startswith(".buildkite/")
+        )
+        if (is_workflow or is_ci_file) and path not in workflows:
+            workflows.append(path)
+    return workflows
+
+
+def detect_has_tests(tree: Iterable[str], manifests: dict[str, str] | None = None) -> bool:
+    """Detect an automated test suite from tree paths or package/pyproject manifests."""
+    for raw in tree or ():
+        path = str(raw or "").strip("/")
+        if not path:
+            continue
+        lower = path.lower()
+        parts = [part for part in lower.split("/") if part]
+        base = parts[-1] if parts else lower
+        if any(part in _TEST_DIR_NAMES for part in parts[:-1]):
+            return True
+        if base.startswith("test_") or base.endswith(_TEST_FILE_SUFFIXES):
+            return True
+        if base in {"pytest.ini", "jest.config.js", "jest.config.ts", "vitest.config.ts", "vitest.config.js"}:
+            return True
+    for name, text in (manifests or {}).items():
+        if not text:
+            continue
+        lowered = str(text).lower()
+        if name.lower().endswith("package.json"):
+            m = re.search(r'"test"\s*:\s*"([^"]*)"', text)
+            if m and not re.match(r"\s*(?:echo\b|exit\s+0\b|true\b)", m.group(1).strip().lower()):
+                return True
+        elif "pytest" in lowered and ("[tool.pytest" in lowered or "pytest" in lowered):
+            return True
+    return False
+
+
 def search_star_bounds(
     *,
     max_stars: int | None = None,
@@ -200,6 +348,8 @@ def repo_signal_adjustment(
     commits_last_30d: int | None = None,
     open_prs: int | None = None,
     has_contributing: bool = False,
+    has_ci: bool = False,
+    has_tests: bool = False,
     max_open_prs: int = 100,
 ) -> int:
     """Bounded score adjustment ([-20, +20]) applied to the LLM repo score.
@@ -240,6 +390,10 @@ def repo_signal_adjustment(
             adjustment += 2
 
     if has_contributing:
+        adjustment += 2
+    if has_ci:
+        adjustment += 1
+    if has_tests:
         adjustment += 2
 
     return max(-20, min(20, adjustment))
@@ -303,6 +457,29 @@ def profile_fit_points(repo: RepoMeta, profile: Profile | None) -> int:
     return max(-12, min(40, points))
 
 
+# Bounded boost when the contributor has previously finished work in the same
+# repository (feedback state "done").  It rewards returning to a project they
+# already know instead of treating every scan as a blank slate.
+REPEAT_CONTRIBUTOR_BOOST = 10
+
+
+def repeat_contributor_boost(
+    repo: RepoMeta | str,
+    done_repos: Iterable[str] = (),
+) -> int:
+    """Return a small bounded boost when ``repo`` is in the done history."""
+    name = repo.full_name if isinstance(repo, RepoMeta) else str(repo)
+    key = name.strip().strip("/").lower()
+    if not key:
+        return 0
+    done = {
+        str(item).strip().strip("/").lower()
+        for item in done_repos
+        if str(item).strip()
+    }
+    return REPEAT_CONTRIBUTOR_BOOST if key in done else 0
+
+
 def discovery_priority(
     repo: RepoMeta,
     *,
@@ -311,6 +488,7 @@ def discovery_priority(
     now: datetime | None = None,
     window_days: int = 30,
     profile: Profile | None = None,
+    done_repos: Iterable[str] = (),
 ) -> int:
     """Pre-selection priority from metadata and (optionally) profile fit.
 
@@ -344,6 +522,10 @@ def discovery_priority(
     elif repo.open_issues <= 50:
         score += 5
 
+    if practice_repo_reason(repo):
+        score -= 80
+
+    score += repeat_contributor_boost(repo, done_repos)
     score += 2 * min(max(issue_count, 0), 5)
     return score
 
@@ -392,6 +574,13 @@ def fallback_why_contribute(repo: RepoMeta, signals: RepoSignals, profile: Profi
 
     skills = ", ".join(profile.skills[:3])
     docs = " and a CONTRIBUTING guide" if signals.has_contributing else ""
+    if signals.has_ci or signals.has_tests:
+        extras: list[str] = []
+        if signals.has_ci:
+            extras.append("CI workflows")
+        if signals.has_tests:
+            extras.append("an automated test suite")
+        docs += f", plus {' and '.join(extras)}"
     second = f"It is a strong place to build {stack} experience{docs}"
     if skills:
         second += f" and lines up with your skills in {skills}"

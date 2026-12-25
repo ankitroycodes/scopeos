@@ -71,8 +71,11 @@ class Settings(BaseSettings):
 
     # --- Scan budgets -----------------------------------------------------
     max_repos_per_scan: int = 15
+    # Health-check a wider candidate pool than the final repo cap so strict
+    # deterministic health rules don't leave only a couple of repos per scan.
+    max_repos_checked_per_scan: int = 60
     max_issues_per_scan: int = 40
-    max_issues_per_repo: int = 5
+    max_issues_per_repo: int = 10
     max_queries: int = 5
     # Wider discovery: larger search pages, pagination, and bounded search
     # concurrency (kept low so the GitHub search rate limit is respected).

@@ -147,6 +147,7 @@ export const REASON_LABELS: Record<string, string> = {
   docs_missing: "No setup docs",
   archived_repo: "Archived repo",
   pr_backlog_congested: "Congested PR queue",
+  practice_repo: "Practice/tutorial repo",
   below_star_minimum: "Under 50 stars",
   above_max_stars: "Above star cap",
   mega_repo_excluded: "Mega-repo excluded",

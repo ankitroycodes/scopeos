@@ -1,0 +1,485 @@
+"""Tests for the Repository Inspector (deterministic and AI-powered modes)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.config import Settings
+from backend.db import Storage
+from backend.inspector import (
+    INSPECTOR_OFFLINE_WARNING,
+    inspect_repository,
+)
+from backend.main import create_app
+from backend.schemas import (
+    ClosedPR,
+    InspectorAIResult,
+    InspectorIssueAnalysis,
+    InspectorOpportunity,
+    IssueCandidate,
+    RepoMeta,
+    RepoSignals,
+)
+
+NOW = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+
+
+def make_repo(full_name: str = "acme/tool", **overrides) -> RepoMeta:
+    data = dict(
+        full_name=full_name,
+        html_url=f"https://github.com/{full_name}",
+        description="Small CLI tool with a real test suite",
+        stars=420,
+        forks=35,
+        open_issues=12,
+        language="Python",
+        topics=["cli", "testing"],
+        pushed_at=NOW - timedelta(days=1),
+        license="MIT",
+        default_branch="main",
+    )
+    data.update(overrides)
+    return RepoMeta(**data)
+
+
+def make_issue(number: int, title: str, **overrides) -> IssueCandidate:
+    data = dict(
+        repo_full_name="acme/tool",
+        number=number,
+        title=title,
+        url=f"https://github.com/acme/tool/issues/{number}",
+        labels=["help wanted"],
+        body="Clear task description with enough detail.",
+        state="open",
+        author="someone",
+        assignees=[],
+        comments_count=0,
+        created_at=NOW - timedelta(days=20),
+        updated_at=NOW - timedelta(days=1),
+    )
+    data.update(overrides)
+    return IssueCandidate(**data)
+
+
+class FakeInspectorGitHub:
+    def __init__(self):
+        self.repos: dict[str, RepoMeta] = {}
+        self.trees: dict[str, list[str]] = {}
+        self.docs: dict[str, object] = {}
+        self.files: dict[tuple[str, str], str] = {}
+        self.languages: dict[str, dict[str, int]] = {}
+        self.open_issues: dict[str, list[object]] = {}
+        self.open_prs: dict[str, int] = {}
+        self.closed_pulls: dict[str, list[ClosedPR]] = {}
+        self.commits: dict[str, int] = {}
+        self.ci_runs: dict[str, list[dict]] = {}
+        self.repo_calls: list[str] = []
+
+    async def get_repo(self, full_name):
+        self.repo_calls.append(full_name)
+        return self.repos.get(full_name)
+
+    async def get_repo_tree(self, full_name, branch, max_entries=120):
+        return list(self.trees.get(full_name, []))[:max_entries]
+
+    async def get_repo_docs(self, full_name):
+        return self.docs.get(full_name)
+
+    async def get_file_text(self, full_name, path):
+        return self.files.get((full_name, path))
+
+    async def count_open_pulls(self, full_name, cap=100):
+        return min(self.open_prs.get(full_name, 0), cap)
+
+    async def get_recent_closed_pulls(self, full_name, limit=10):
+        return list(self.closed_pulls.get(full_name, []))[:limit]
+
+    async def count_recent_commits(self, full_name, since, cap=100):
+        return min(self.commits.get(full_name, 0), cap)
+
+    async def get_languages(self, full_name):
+        return dict(self.languages.get(full_name, {}))
+
+    async def get_ci_runs(self, full_name, limit=5):
+        return list(self.ci_runs.get(full_name, []))[:limit]
+
+    async def get_open_issues(self, full_name, limit=30):
+        return list(self.open_issues.get(full_name, []))[:limit]
+
+
+def build_github() -> FakeInspectorGitHub:
+    gh = FakeInspectorGitHub()
+    repo = make_repo()
+    gh.repos["acme/tool"] = repo
+    gh.trees["acme/tool"] = [
+        "README.md",
+        "CONTRIBUTING.md" if False else "package.json",
+        "src/app.py",
+        "tests/test_app.py",
+    ]
+    body_issue = (
+        "Steps to reproduce:\n1. Send a request that returns HTTP 429.\n"
+        "Expected: retry with backoff.\nActual: raises immediately.\n```\nTraceback: RateLimitError\n```"
+    )
+    from backend.github_client import RepoDocs
+
+    gh.docs["acme/tool"] = RepoDocs(
+        contributing_path=None,
+        readme_text="# Tool\n\nInstall with pip and run pytest to test changes.",
+    )
+    gh.files[("acme/tool", "package.json")] = (
+        '{"name":"tool","version":"1.0.0","scripts":{"test":"pytest"},'
+        '"devDependencies":{"typescript":"^5.0.0"}}\n'
+    )
+    gh.languages["acme/tool"] = {"Python": 900, "Shell": 100}
+    gh.open_prs["acme/tool"] = 3
+    gh.commits["acme/tool"] = 22
+    gh.closed_pulls["acme/tool"] = [
+        ClosedPR(
+            number=i,
+            created_at=NOW - timedelta(days=20),
+            closed_at=NOW - timedelta(days=19, hours=20),
+            merged_at=NOW - timedelta(days=19, hours=20),
+            author=f"outside{i}",
+            author_association="CONTRIBUTOR",
+        )
+        for i in range(1, 6)
+    ]
+    gh.open_issues["acme/tool"] = [
+        make_issue(
+            1,
+            "Fix HTTP 429 retry with backoff",
+            labels=["help wanted", "bug"],
+            body=body_issue,
+        ),
+        # Pull requests are returned by the issues endpoint too; must be skipped.
+        {"number": 99, "title": "A PR", "pull_request": {"url": "x"}},
+        make_issue(
+            2,
+            "Windows installer crashes with .exe",
+            labels=["bug"],
+            body="crash",
+            assignees=["alice"],
+            updated_at=NOW - timedelta(days=2),
+        ),
+        make_issue(
+            3,
+            "Add CSV export option",
+            labels=["enhancement"],
+            body="Please add CSV export to the CLI.",
+            updated_at=NOW - timedelta(days=3),
+        ),
+    ]
+    return gh
+
+
+class OfflineInspectorLLM:
+    def __init__(self):
+        self.calls = 0
+
+    async def inspect_repo(self, repo, issues, **kwargs):
+        self.calls += 1
+        raise ConnectionError("connection refused")
+
+
+class MockInspectorLLM:
+    def __init__(self, *, include_ai_ideas_seen=None):
+        self.calls = 0
+        self.kwargs = None
+        self.include_ai_ideas_seen = include_ai_ideas_seen
+
+    async def inspect_repo(self, repo, issues, **kwargs):
+        self.calls += 1
+        self.kwargs = kwargs
+        return InspectorAIResult(
+            issues=[
+                InspectorIssueAnalysis(
+                    number=1,
+                    fit_score=94,
+                    summary="AI says this is a high-impact retry fix.",
+                    testability="high",
+                    testability_reason="Can be covered by a unit test on the retry helper.",
+                    estimated_effort="<1h",
+                    red_flags=["AI red flag"],
+                    steps_markdown="1. Open src/app.py\n2. Add retry logic\n3. Add a regression test",
+                    files_to_read=["src/app.py", "does/not/exist.py"],
+                )
+            ],
+            opportunities=[
+                InspectorOpportunity(
+                    title="Add a retry unit test",
+                    category="tests",
+                    evidence="src/app.py has no corresponding retry test in tests/.",
+                    evidence_path="src/app.py",
+                    effort="<1h",
+                    why_mergeable="Test-only change.",
+                    proposed_pr_steps=["Add test", "Run pytest"],
+                ),
+                InspectorOpportunity(
+                    title="Add CI workflow",
+                    category="ci",
+                    evidence="No workflow exists in the tree.",
+                    effort="1-3h",
+                    why_mergeable="CI-only change.",
+                    proposed_pr_steps=["Create workflow", "Open PR"],
+                ),
+                InspectorOpportunity(
+                    title="Add CONTRIBUTING guide",
+                    category="docs",
+                    evidence="No CONTRIBUTING.md exists.",
+                    effort="<1h",
+                    why_mergeable="Docs-only change.",
+                    proposed_pr_steps=["Write guide", "Open PR"],
+                ),
+            ],
+        )
+
+
+def make_settings(tmp_path) -> Settings:
+    return Settings(
+        _env_file=None,
+        github_token="",
+        supabase_url="",
+        supabase_service_key="",
+        cors_origins="http://localhost:5173",
+        settings_file=str(tmp_path / ".env"),
+        llm_timeout_seconds=1.0,
+        retry_max_attempts=1,
+    )
+
+
+class InspectorPipelineStub:
+    def __init__(self, settings, storage, github, llm):
+        self.settings = settings
+        self.storage = storage
+        self.github = github
+        self.llm = llm
+        self.web_provider = None
+
+
+def test_parse_pull_request_items_are_skipped_by_inspector_context():
+    # Sanity check on the fake's PR filtering path via the service.
+    async def run():
+        gh = build_github()
+        settings = make_settings(__import__("pathlib").Path("."))
+        result = await inspect_repository(
+            "acme/tool",
+            github=gh,
+            llm=OfflineInspectorLLM(),
+            settings=settings,
+            max_issues=8,
+            now=NOW,
+        )
+        assert all(item.issue.number != 99 for item in result.issues)
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_inspector_deterministic_offline_returns_health_issues_and_opportunities(tmp_path):
+    gh = build_github()
+    settings = make_settings(tmp_path)
+    result = await inspect_repository(
+        "acme/tool",
+        github=gh,
+        llm=OfflineInspectorLLM(),
+        settings=settings,
+        max_issues=8,
+        feedback_items=[],
+        now=NOW,
+    )
+
+    assert result.mode == "deterministic"
+    assert result.repo.full_name == "acme/tool"
+    assert result.languages == {"Python": 900, "Shell": 100}
+    assert "Python" in result.stack
+    assert result.open_prs == 3
+    assert result.commits_last_30d == 22
+    assert result.merged_prs_sampled == 5
+    assert result.outside_merged_prs == 5
+    assert result.maintainer_speed == "fast"
+    assert result.ci_status == "none"
+    assert result.ci_workflows == []
+    assert result.has_tests is True
+    assert result.has_contributing is False
+    assert "README.md" in result.top_level_tree
+    assert "src" in result.top_level_tree
+    assert result.hidden_by_feedback == 0
+    assert result.warnings and any(INSPECTOR_OFFLINE_WARNING in w for w in result.warnings)
+
+    by_number = {item.issue.number: item for item in result.issues}
+    assert set(by_number) == {1, 2, 3}
+    bug = by_number[1]
+    assert bug.fit_score > 0
+    assert bug.testability == "high"
+    assert bug.game_plan and bug.game_plan.steps_markdown
+    assert bug.game_plan.files_to_read
+    assigned = by_number[2]
+    assert any("assigned" in flag.lower() for flag in assigned.red_flags)
+    assert any("reproduction" in flag.lower() for flag in assigned.red_flags)
+    assert any("platform" in flag.lower() for flag in assigned.red_flags)
+    assert assigned.testability in ("low", "medium")
+    assert assigned.fit_score < bug.fit_score
+
+    assert 3 <= len(result.opportunities) <= 6
+    for opp in result.opportunities:
+        assert opp.title.strip()
+        assert opp.evidence.strip()
+        assert opp.why_mergeable.strip()
+        assert opp.proposed_pr_steps
+        assert opp.category in {"ci", "tests", "docs", "code", "dx"}
+        assert opp.effort in {"<1h", "1-3h", "3-8h", ">1 day"}
+        if opp.evidence_path is not None:
+            assert opp.evidence_path in gh.trees["acme/tool"]
+    categories = {opp.category for opp in result.opportunities}
+    assert "ci" in categories
+    assert "docs" in categories
+
+
+@pytest.mark.asyncio
+async def test_inspector_merges_mocked_ai_issue_analysis_and_ideas(tmp_path):
+    gh = build_github()
+    settings = make_settings(tmp_path)
+    llm = MockInspectorLLM()
+    result = await inspect_repository(
+        "https://github.com/acme/tool",
+        github=gh,
+        llm=llm,
+        settings=settings,
+        max_issues=5,
+        include_ai_ideas=True,
+        now=NOW,
+    )
+    assert len(gh.repo_calls) == 1 and gh.repo_calls[0] == "acme/tool"
+    assert llm.calls == 1
+    assert result.mode == "ai"
+    assert result.mode_reason is None
+    issue = next(item for item in result.issues if item.issue.number == 1)
+    assert issue.fit_score == 94
+    assert issue.deterministic is False
+    assert issue.summary.startswith("AI says")
+    assert issue.testability == "high"
+    assert issue.testability_reason.startswith("Can be covered")
+    assert issue.game_plan is not None
+    assert issue.game_plan.steps_markdown.startswith("1. Open src/app.py")
+    # AI-invented files are filtered against the real tree.
+    assert issue.game_plan.files_to_read == ["src/app.py"]
+    assert any("AI red flag" in flag for flag in issue.red_flags)
+    titles = [opp.title for opp in result.opportunities]
+    assert titles == ["Add a retry unit test", "Add CI workflow", "Add CONTRIBUTING guide"]
+
+
+@pytest.mark.asyncio
+async def test_inspector_respects_include_ai_ideas_false_and_feedback_hiding(tmp_path):
+    from backend.schemas import IssueFeedback
+
+    gh = build_github()
+    settings = make_settings(tmp_path)
+    feedback = [
+        IssueFeedback(
+            id="fb1",
+            target_type="issue",
+            state="done",
+            key="acme/tool#1",
+            repo_full_name="acme/tool",
+            issue_number=1,
+            issue_url="https://github.com/acme/tool/issues/1",
+            title="Fix HTTP 429 retry with backoff",
+        )
+    ]
+    result = await inspect_repository(
+        "acme/tool",
+        github=gh,
+        llm=MockInspectorLLM(),
+        settings=settings,
+        max_issues=8,
+        include_ai_ideas=False,
+        feedback_items=feedback,
+        now=NOW,
+    )
+    assert result.mode == "ai"
+    assert result.hidden_by_feedback == 1
+    assert all(item.issue.number != 1 for item in result.issues)
+    assert result.opportunities == []
+
+
+def test_inspector_endpoint_client_isolation_and_errors(tmp_path):
+    settings = make_settings(tmp_path)
+    storage = Storage(settings)
+    gh = build_github()
+    pipeline = InspectorPipelineStub(settings, storage, gh, MockInspectorLLM())
+    app = create_app(settings, pipeline=pipeline)
+    headers_a = {"X-Client-Id": "client-a"}
+    headers_b = {"X-Client-Id": "client-b"}
+
+    with TestClient(app) as client:
+        # Client A marks issue #1 done (stored feedback is isolated per client).
+        feedback_payload = {
+            "state": "done",
+            "target_type": "issue",
+            "issue": {
+                "issue": {
+                    "repo_full_name": "acme/tool",
+                    "number": 1,
+                    "title": "Fix HTTP 429 retry with backoff",
+                    "url": "https://github.com/acme/tool/issues/1",
+                },
+                "repo": make_repo().model_dump(mode="json"),
+                "fit_score": 80,
+                "summary": "Good issue",
+            },
+        }
+        response = client.post("/feedback", json=feedback_payload, headers=headers_a)
+        assert response.status_code == 201, response.text
+
+        res_a = client.post("/repos/inspect", json={"repo": "https://github.com/acme/tool", "max_issues": 5}, headers=headers_a)
+        assert res_a.status_code == 200, res_a.text
+        data_a = res_a.json()
+        assert data_a["mode"] == "ai"
+        assert data_a["hidden_by_feedback"] == 1
+        assert {item["issue"]["number"] for item in data_a["issues"]} == {2, 3}
+
+        res_b = client.post("/repos/inspect", json={"repo": "acme/tool", "max_issues": 5}, headers=headers_b)
+        assert res_b.status_code == 200, res_b.text
+        data_b = res_b.json()
+        assert data_b["hidden_by_feedback"] == 0
+        assert 1 in [item["issue"]["number"] for item in data_b["issues"]]
+
+        # Invalid repository reference is a request validation error.
+        bad = client.post("/repos/inspect", json={"repo": "not a repo"}, headers=headers_a)
+        assert bad.status_code == 422
+        invalid_max = client.post("/repos/inspect", json={"repo": "acme/tool", "max_issues": 999}, headers=headers_a)
+        assert invalid_max.status_code == 422
+
+        # Unknown repository returns 404.
+        missing = client.post("/repos/inspect", json={"repo": "acme/missing"}, headers=headers_a)
+        assert missing.status_code == 404
+
+    asyncio.run(storage.aclose())
+
+
+def test_inspector_endpoint_works_with_offline_llm(tmp_path):
+    settings = make_settings(tmp_path)
+    storage = Storage(settings)
+    gh = build_github()
+    pipeline = InspectorPipelineStub(settings, storage, gh, OfflineInspectorLLM())
+    app = create_app(settings, pipeline=pipeline)
+    with TestClient(app) as client:
+        response = client.post(
+            "/repos/inspect",
+            json={"repo": "acme/tool", "max_issues": 6, "include_ai_ideas": True},
+            headers={"X-Client-Id": "offline-client"},
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["mode"] == "deterministic"
+        assert data["mode_reason"]
+        assert data["issues"]
+        assert 3 <= len(data["opportunities"]) <= 6
+        assert any("deterministic" in warning.lower() for warning in data["warnings"])
+        assert data["repo"]["full_name"] == "acme/tool"
+    asyncio.run(storage.aclose())

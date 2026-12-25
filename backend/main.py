@@ -16,6 +16,12 @@ from fastapi.responses import StreamingResponse
 from .config import Settings, get_settings
 from .db import Storage
 from .github_client import GitHubClient
+from .inspector import (
+    InspectorError,
+    InspectorGitHubError,
+    RepoNotFoundError,
+    inspect_repository,
+)
 from .llm_client import LLMClient
 from .pipeline import Pipeline, PipelineError
 from .profile import is_valid_handle
@@ -31,6 +37,8 @@ from .schemas import (
     LLMTestRequest,
     Profile,
     ProfileRequest,
+    RepoInspectRequest,
+    RepoInspectResult,
     ScanCreated,
     ScanEvent,
     ScanHistoryItem,
@@ -372,6 +380,44 @@ def create_app(settings: Settings | None = None, pipeline: Pipeline | None = Non
         try:
             return await request.app.state.pipeline.build_profile(body)
         except PipelineError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Repository inspector
+    # ------------------------------------------------------------------
+
+    @app.post("/repos/inspect", response_model=RepoInspectResult)
+    async def inspect_repo(
+        body: RepoInspectRequest,
+        request: Request,
+        client_id: str | None = Query(default=None),
+        x_client_id: str | None = Header(default=None, alias="X-Client-Id"),
+    ) -> RepoInspectResult:
+        state = request.app.state
+        cid = _client_id(x_client_id, client_id)
+        feedback_items: list[IssueFeedback] = []
+        if state.storage is not None:
+            try:
+                feedback_items = await state.storage.list_feedback(cid)
+            except Exception as exc:  # noqa: BLE001 - feedback is an enhancement, not a hard failure
+                logger.warning("Could not load feedback history for %s: %s", cid, exc)
+        try:
+            return await inspect_repository(
+                body.repo,
+                github=state.github,
+                llm=state.llm,
+                settings=state.settings,
+                max_issues=body.max_issues,
+                include_ai_ideas=body.include_ai_ideas,
+                feedback_items=feedback_items,
+            )
+        except RepoNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except InspectorGitHubError as exc:
+            detail = str(exc)
+            code = status.HTTP_429_TOO_MANY_REQUESTS if "rate limit" in detail.lower() else status.HTTP_502_BAD_GATEWAY
+            raise HTTPException(status_code=code, detail=detail) from exc
+        except InspectorError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------
