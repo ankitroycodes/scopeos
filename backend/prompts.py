@@ -84,8 +84,213 @@ def strip_think_blocks(text: str) -> str:
     return cleaned
 
 
+def _sanitize_json_strings(text: str) -> str:
+    """Escape raw control chars and unescaped inner quotes in JSON strings.
+
+    ``json.loads`` rejects strings such as ``"summary": "Fix "retry" logic"``
+    with ``Expecting ',' delimiter``.  A quote inside a string is treated as a
+    closing delimiter only when the next non-whitespace character can legally
+    follow a JSON string (comma, colon, closing bracket/brace, another quote,
+    or the end of the reply); otherwise it is escaped.
+    """
+    out: list[str] = []
+    in_string = False
+    index = 0
+    length = len(text)
+    closers = ",}]:[{\""
+    hex_digits = "0123456789abcdefABCDEF"
+    while index < length:
+        char = text[index]
+        if not in_string:
+            out.append(char)
+            if char == '"':
+                in_string = True
+            index += 1
+            continue
+
+        if char == "\\":
+            if index + 1 >= length:
+                out.append("\\\\")
+                index += 1
+                continue
+            nxt = text[index + 1]
+            if nxt in '"\\/bfnrt':
+                out.append(char)
+                out.append(nxt)
+                index += 2
+                continue
+            if (
+                nxt == "u"
+                and index + 5 < length
+                and all(digit in hex_digits for digit in text[index + 2 : index + 6])
+            ):
+                out.append(text[index : index + 6])
+                index += 6
+                continue
+            # Invalid escape (common in unescaped Windows paths / prose).
+            out.append("\\\\")
+            index += 1
+            continue
+
+        if char == '"':
+            lookahead = index + 1
+            while lookahead < length and text[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead >= length or text[lookahead] in closers:
+                out.append('"')
+                in_string = False
+            else:
+                out.append('\\"')
+            index += 1
+            continue
+
+        if char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif ord(char) < 0x20:
+            out.append(f"\\u{ord(char):04x}")
+        else:
+            out.append(char)
+        index += 1
+
+    if in_string:
+        out.append('"')
+    return "".join(out)
+
+
+def _remove_trailing_commas(text: str) -> str:
+    """Remove commas directly before ``}`` or ``]`` outside JSON strings."""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < length and text[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead < length and text[lookahead] in "}]":
+                index += 1
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _repair_missing_commas(text: str) -> str:
+    """Insert a missing comma reported by the JSON decoder, iteratively."""
+    repaired = text
+    for _ in range(24):
+        try:
+            json.loads(repaired)
+            return repaired
+        except json.JSONDecodeError as exc:
+            if not exc.msg.startswith("Expecting ',' delimiter"):
+                break
+            pos = max(0, min(len(repaired), exc.pos))
+            before = repaired[:pos].rstrip()
+            if not before or before[-1] in ",:[{":
+                break
+            candidate = repaired[:pos] + ", " + repaired[pos:]
+            if candidate == repaired:
+                break
+            repaired = candidate
+    return repaired
+
+
+def _repair_json_text(text: str) -> str:
+    repaired = _sanitize_json_strings(text)
+    repaired = _remove_trailing_commas(repaired)
+    repaired = _repair_missing_commas(repaired)
+    return _remove_trailing_commas(repaired)
+
+
+def _find_balanced_object(text: str, start: int) -> int | None:
+    """Return the index of the ``}`` matching the ``{`` at ``start``."""
+    if start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _recover_partial_inspector_object(text: str) -> dict[str, Any] | None:
+    """Salvage complete entries from a truncated/malformed inspector reply."""
+    recovered: dict[str, Any] = {}
+    for key in ("issues", "opportunities"):
+        match = re.search(r'"' + key + r'"\s*:\s*\[', text)
+        if match is None:
+            continue
+        items: list[Any] = []
+        index = match.end()
+        while index < len(text):
+            while index < len(text) and text[index] in " \t\r\n,":
+                index += 1
+            if index >= len(text) or text[index] == "]":
+                break
+            if text[index] != "{":
+                break
+            end = _find_balanced_object(text, index)
+            if end is None:
+                break
+            chunk = text[index : end + 1]
+            parsed_chunk: Any = None
+            for candidate in (chunk, _repair_json_text(chunk)):
+                try:
+                    parsed_chunk = json.loads(candidate)
+                    break
+                except json.JSONDecodeError:
+                    continue
+            if not isinstance(parsed_chunk, dict):
+                break
+            items.append(parsed_chunk)
+            index = end + 1
+        if items:
+            recovered[key] = items
+    return recovered or None
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
-    """Best-effort extraction of a JSON object from a model response."""
+    """Best-effort extraction and lightweight repair of a model JSON reply."""
     if not text:
         raise ValueError("Empty response")
     raw = strip_think_blocks(text).strip()
@@ -97,17 +302,59 @@ def extract_json_object(text: str) -> dict[str, Any]:
         if raw.lower().startswith("json"):
             raw = raw[4:]
         raw = raw.strip()
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        start = raw.find("{")
-        end = raw.rfind("}")
-        if start == -1 or end <= start:
-            raise ValueError("Response did not contain a JSON object")
-        parsed = json.loads(raw[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise ValueError("Expected a JSON object")
-    return parsed
+
+    start = raw.find("{")
+    if start == -1:
+        raise ValueError("Response did not contain a JSON object")
+    candidate = raw[start:]
+    last_error: Exception | None = None
+
+    # 1. Direct parse (and raw_decode handles trailing commentary/new objects).
+    for parse_candidate in (raw, candidate):
+        try:
+            parsed = json.loads(parse_candidate)
+        except json.JSONDecodeError as exc:
+            last_error = exc
+        else:
+            if isinstance(parsed, dict):
+                return parsed
+        try:
+            decoder = json.JSONDecoder()
+            parsed, _end = decoder.raw_decode(parse_candidate)
+        except json.JSONDecodeError as exc:
+            last_error = exc
+        else:
+            if isinstance(parsed, dict):
+                return parsed
+            last_error = ValueError("Expected a JSON object")
+
+    # 2. Trim to a balanced/outer object region, then apply lightweight repairs.
+    end = candidate.rfind("}")
+    region = candidate[: end + 1] if end >= 0 else candidate
+    for repaired_candidate in (
+        region,
+        _repair_json_text(region),
+        _repair_json_text(candidate),
+    ):
+        try:
+            parsed = json.loads(repaired_candidate)
+        except json.JSONDecodeError as exc:
+            last_error = exc
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+
+    # 3. Partial extraction: keep complete issue/opportunity entries from a
+    # truncated response rather than discarding the whole reply.
+    partial = _recover_partial_inspector_object(_repair_json_text(candidate))
+    if partial is not None:
+        return partial
+
+    if isinstance(last_error, json.JSONDecodeError):
+        raise ValueError(f"Malformed JSON object: {last_error}") from last_error
+    if last_error is not None:
+        raise ValueError(str(last_error)) from last_error
+    raise ValueError("Expected a JSON object")
 
 
 SCORE_BAND_LABELS = (
@@ -533,30 +780,30 @@ def build_repo_score_messages(
 INSPECTOR_SYSTEM = """You inspect ONE GitHub repository for a contributor who wants their next merged pull request.
 You receive repository metadata, health signals, a file tree, docs/manifest snippets, and the current open issues.
 
-Return ONLY a JSON object with this exact shape:
+Return ONLY a compact JSON object with this exact shape:
 {
   "issues": [
     {
       "number": <open issue number from the supplied list>,
       "fit_score": <integer 0-100>,
-      "summary": "<1-2 plain-English sentences: what the issue asks and whether it is worth taking>",
+      "summary": "<one short plain-English sentence, max ~18 words: what the issue asks and whether it is worth taking>",
       "testability": "<high | medium | low>",
-      "testability_reason": "<1 short sentence explaining how a fix could be verified>",
+      "testability_reason": "<max ~12 words explaining how a fix could be verified>",
       "estimated_effort": "<one of: \\"<1h\\", \\"1-3h\\", \\"3-8h\\", \\">1 day\\">",
-      "red_flags": ["<short concrete concern>", "..."],
-      "steps_markdown": "<4-7 numbered markdown steps for a concrete PR: read/understand, locate files, implement, test, open PR>",
-      "files_to_read": ["<path that appears in the supplied tree>", "..."]
+      "red_flags": ["<short concrete concern, 0-2 items>"],
+      "steps_markdown": "<3-5 brief numbered markdown steps, max ~70 words total: read, locate files, implement, test, open PR>",
+      "files_to_read": ["<path from the supplied tree, 0-3 items>"]
     }
   ],
   "opportunities": [
     {
-      "title": "<concise PR title>",
+      "title": "<concise PR title, max ~12 words>",
       "category": "<ci | tests | docs | code | dx>",
-      "evidence": "<exact, concrete evidence from the supplied tree/docs/manifests/health data>",
+      "evidence": "<exact concrete evidence from the supplied tree/docs/manifests/health data, max ~25 words>",
       "evidence_path": "<existing path or null>",
       "effort": "<one of: \\"<1h\\", \\"1-3h\\", \\"3-8h\\", \\">1 day\\">",
-      "why_mergeable": "<why a maintainer is likely to merge this small PR>",
-      "proposed_pr_steps": ["<step>", "..."]
+      "why_mergeable": "<why a maintainer is likely to merge this small PR, max ~20 words>",
+      "proposed_pr_steps": ["<short step>", "<short step>", "<short step>"]
     }
   ]
 }
@@ -577,7 +824,10 @@ Rules for opportunities:
 - evidence_path must be an existing path from the supplied tree or null.
 - Vary categories when the evidence supports it: ci, tests, docs, code, dx.
 - If opportunities are not requested, return an empty "opportunities" array.
-- No markdown fences, no commentary, JSON only."""
+
+Output discipline:
+- Keep every string short and avoid repeating repository context or file contents. Aim for a compact JSON reply under ~2,000 tokens.
+- No markdown fences, no commentary, valid JSON only."""
 
 
 # Prompt-size budgets. The inspector targets 8,192-context endpoints by
@@ -662,6 +912,7 @@ def build_inspector_messages(
     max_issues: int,
     workflows: dict[str, str] | None = None,
     max_chars: int | None = INSPECTOR_MAX_PROMPT_CHARS,
+    compact: bool = False,
 ) -> list[Message]:
     """Build a budgeted inspector prompt.
 
@@ -706,6 +957,18 @@ def build_inspector_messages(
     include_docs = True
     include_manifests = True
     compact_issues = False
+    if compact:
+        readme_limit = min(readme_limit, 700)
+        contrib_limit = min(contrib_limit, 450)
+        manifest_limit = min(manifest_limit, 450)
+        workflow_limit = min(workflow_limit, 350)
+        workflow_max = min(workflow_max, 1)
+        tree_entries = min(tree_entries, 50)
+        tree_chars = min(tree_chars, 1200)
+        top_entries = min(top_entries, 20)
+        top_chars = min(top_chars, 250)
+        body_limits = [min(limit, 100) for limit in body_limits]
+        fallback_max = min(fallback_max, 2)
 
     def render() -> list[Message]:
         title_limit = 90 if compact_issues else INSPECTOR_PROMPT_ISSUE_TITLE_CHARS
@@ -841,9 +1104,17 @@ def build_inspector_messages(
             f"OPEN ISSUES ({len(input_issues)}):\n{issues_text}\n\n"
             f"DETERMINISTIC CANDIDATE OPPORTUNITIES (reference only; improve or replace with better evidence):\n{fallback_text}\n\n"
             + (
-                "Analyze every supplied open issue and propose 3-6 proactive unfiled-PR opportunities."
-                if include_ai_ideas
-                else "Analyze every supplied open issue; do not propose opportunities (return an empty opportunities array)."
+                (
+                    "Return a compact JSON reply: analyze the supplied open issues and propose 3-4 "
+                    "concise proactive unfiled-PR opportunities. Use short strings and at most 3 steps "
+                    "per issue/opportunity so the whole JSON stays under ~1,500 tokens."
+                )
+                if include_ai_ideas and compact
+                else (
+                    "Analyze the supplied open issues and propose 3-6 proactive unfiled-PR opportunities."
+                    if include_ai_ideas
+                    else "Analyze every supplied open issue; do not propose opportunities (return an empty opportunities array)."
+                )
             )
         )
         return [{"role": "system", "content": system}, {"role": "user", "content": user}]

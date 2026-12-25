@@ -33,6 +33,7 @@ from .prompts import (
     game_plan_schema_hint,
     inspector_schema_hint,
     repo_score_schema_hint,
+    strip_think_blocks,
     triage_schema_hint,
 )
 from .query_utils import normalize_issue_query
@@ -115,6 +116,65 @@ class LLMError(RuntimeError):
 
 class LLMValidationError(LLMError):
     """Raised when the model's structured output is still invalid after a repair retry."""
+
+
+class LLMOutputTruncatedError(LLMError):
+    """Raised when the model stopped because it hit the output token limit."""
+
+
+def is_truncated_output_error(exc: BaseException | None) -> bool:
+    """True when a model reply was explicitly cut off by ``max_tokens``."""
+    if exc is None:
+        return False
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, LLMOutputTruncatedError):
+            return True
+        message = str(current).lower()
+        if "finish_reason=length" in message or "finish_reason: length" in message:
+            return True
+        if "finish_reason" in message and "length" in message and "truncat" in message:
+            return True
+        if "output was truncated" in message or "response was truncated" in message:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+# Qwen3 chat templates can spend thousands of completion tokens on hidden
+# reasoning unless thinking is disabled explicitly for the request.
+def _should_disable_thinking(model: str) -> bool:
+    lowered = (model or "").lower()
+    return "qwen" in lowered or "qwq" in lowered
+
+
+INSPECTOR_MAX_OUTPUT_TOKENS = 3000
+INSPECTOR_CONTEXT_WINDOW_TOKENS = 8192
+_INSPECTOR_CONTEXT_HEADROOM = 128
+
+
+def _inspector_max_tokens(messages: list[dict[str, Any]]) -> int:
+    """Pick a generous but context-safe output cap for the inspector prompt.
+
+    Normal prompts get 3,000 tokens so issue analyses + opportunities do not
+    truncate mid-JSON; near-full 8,192-context prompts reserve fewer tokens so
+    the request still fits the model window.
+    """
+    prompt_chars = sum(
+        len(str(message.get("content") or ""))
+        for message in messages
+        if isinstance(message, dict)
+    )
+    # Conservative chars-per-token estimate (code/prose mix ~4 chars/token).
+    estimated_prompt_tokens = (prompt_chars + 3) // 4 + 1
+    available = (
+        INSPECTOR_CONTEXT_WINDOW_TOKENS
+        - estimated_prompt_tokens
+        - _INSPECTOR_CONTEXT_HEADROOM
+    )
+    return max(512, min(INSPECTOR_MAX_OUTPUT_TOKENS, available))
 
 
 _OFFLINE_EXCEPTION_NAMES = frozenset(
@@ -297,15 +357,24 @@ class LLMClient:
     # ------------------------------------------------------------------
 
     async def _complete_with_meta(
-        self, messages: list[dict[str, Any]], *, use_json: bool
-    ) -> tuple[str, str, dict[str, int | None]]:
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        use_json: bool,
+        max_tokens: int | None = None,
+        extra_body: dict[str, Any] | None = None,
+    ) -> tuple[str, str, dict[str, int | None], str | None]:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": self.settings.llm_temperature,
         }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max(1, int(max_tokens))
         if use_json:
             kwargs["response_format"] = {"type": "json_object"}
+        if extra_body:
+            kwargs["extra_body"] = extra_body
         # Every AI call is bounded by a hard timeout so an unreachable or hung
         # endpoint hands control back to the deterministic fallback promptly.
         timeout = max(0.05, float(self.settings.llm_timeout_seconds))
@@ -315,14 +384,30 @@ class LLMClient:
         choices = getattr(resp, "choices", None) or []
         if not choices:
             raise LLMError("Model returned no choices")
-        content = choices[0].message.content
+        choice = choices[0]
+        content = getattr(getattr(choice, "message", None), "content", None)
         if isinstance(content, list):  # some gateways return content parts
             content = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
         raw_text = content or ""
-        return raw_text.strip(), raw_text, _extract_usage(resp)
+        finish_reason = getattr(choice, "finish_reason", None)
+        if not isinstance(finish_reason, str):
+            finish_reason = None
+        return raw_text.strip(), raw_text, _extract_usage(resp), finish_reason
 
-    async def _complete(self, messages: list[dict[str, str]], *, use_json: bool) -> str:
-        content, _raw, _usage = await self._complete_with_meta(messages, use_json=use_json)
+    async def _complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        use_json: bool,
+        max_tokens: int | None = None,
+        extra_body: dict[str, Any] | None = None,
+    ) -> str:
+        content, _raw, _usage, _finish_reason = await self._complete_with_meta(
+            messages,
+            use_json=use_json,
+            max_tokens=max_tokens,
+            extra_body=extra_body,
+        )
         return content
 
     async def _record_trace(
@@ -382,6 +467,25 @@ class LLMClient:
         *,
         step: str = "llm",
         target: str | None = None,
+        max_tokens: int | None = None,
+        extra_body: dict[str, Any] | None = None,
+    ) -> str:
+        return await self._chat_response(
+            messages,
+            step=step,
+            target=target,
+            max_tokens=max_tokens,
+            extra_body=extra_body,
+        )
+
+    async def _chat_response(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        step: str = "llm",
+        target: str | None = None,
+        max_tokens: int | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> str:
         use_json = self._json_mode
         json_fallback_used = False
@@ -396,7 +500,12 @@ class LLMClient:
                 ]
                 started = time.perf_counter()
                 try:
-                    content, raw_text, usage = await self._complete_with_meta(messages, use_json=use_json)
+                    content, raw_text, usage, finish_reason = await self._complete_with_meta(
+                        messages,
+                        use_json=use_json,
+                        max_tokens=max_tokens,
+                        extra_body=extra_body,
+                    )
                 except Exception as exc:  # noqa: BLE001 - classified below
                     latency_ms = int((time.perf_counter() - started) * 1000)
                     error_text = f"{type(exc).__name__}: {str(exc)[:400]}"
@@ -423,6 +532,11 @@ class LLMClient:
                         continue
                     break
                 latency_ms = int((time.perf_counter() - started) * 1000)
+                truncated = finish_reason == "length"
+                truncation_error = (
+                    f"LLM output was truncated (finish_reason=length, {len(raw_text)} chars); "
+                    "response hit the output token limit."
+                )
                 await self._record_trace(
                     step=step,
                     target=target,
@@ -430,9 +544,14 @@ class LLMClient:
                     raw_response=raw_text,
                     latency_ms=latency_ms,
                     usage=usage,
-                    status="ok",
-                    error=None,
+                    status="error" if truncated else "ok",
+                    error=truncation_error if truncated else None,
                 )
+                if truncated:
+                    # Do not ask for a JSON repair of a half-written reply: the
+                    # caller can retry with fewer items/shorter instructions or
+                    # fall back to deterministic analysis.
+                    raise LLMOutputTruncatedError(truncation_error)
                 return content
         raise LLMError(f"LLM request failed: {type(last_exc).__name__}: {str(last_exc).strip()}".rstrip(": ")) from last_exc
 
@@ -444,11 +563,24 @@ class LLMClient:
         *,
         step: str = "llm",
         target: str | None = None,
+        max_tokens: int | None = None,
+        disable_thinking: bool = False,
     ) -> BaseModel:
         convo = list(messages)
+        extra_body = (
+            {"chat_template_kwargs": {"enable_thinking": False}}
+            if disable_thinking
+            else None
+        )
         last_error: Exception | None = None
         for attempt in range(2):  # initial call + one repair retry
-            content = await self._chat(convo, step=step, target=target)
+            content = await self._chat(
+                convo,
+                step=step,
+                target=target,
+                max_tokens=max_tokens,
+                extra_body=extra_body,
+            )
             try:
                 data = extract_json_object(content)
                 return model_cls.model_validate(data)
@@ -456,12 +588,15 @@ class LLMClient:
                 last_error = exc
                 logger.info("Structured output invalid (attempt %s): %s", attempt + 1, exc)
                 if attempt == 0:
+                    cleaned_reply = strip_think_blocks(content).strip()
                     convo = list(messages) + [
-                        {"role": "assistant", "content": content[:4000]},
+                        {"role": "assistant", "content": cleaned_reply[:4000]},
                         {
                             "role": "user",
                             "content": (
                                 f"Your previous reply was invalid: {describe_validation_error(exc)}\n"
+                                "Fix ONLY the JSON syntax/schema error (missing commas, unescaped quotes, "
+                                "trailing commas, or a truncated tail) without rewriting the whole payload. "
                                 f"Reply again with ONLY one valid JSON object using exactly these keys: {schema_hint}. "
                                 "No markdown fences, no commentary."
                             ),
@@ -668,35 +803,80 @@ class LLMClient:
         max_prompt_chars = getattr(
             self.settings, "inspector_max_prompt_chars", INSPECTOR_MAX_PROMPT_CHARS
         )
-        messages = build_inspector_messages(
-            repo,
-            languages=languages,
-            stack=stack,
-            signals=signals,
-            ci_status=str(ctx_value("ci_status", "unknown")),
-            ci_workflows=ci_workflows,
-            has_contributing=bool(ctx_value("has_contributing", False)),
-            contributing_path=ctx_value("contributing_path", None),
-            has_tests=bool(ctx_value("has_tests", False)),
-            top_level_tree=top_level_tree,
-            tree=tree,
-            docs_snippets=docs_snippets,
-            manifests=manifests,
-            issues=issues,
-            deterministic_opportunities=opportunities,
-            include_ai_ideas=include_ai_ideas,
-            max_issues=max(1, int(max_issues if max_issues is not None else (len(issues) or 1))),
-            workflows=workflow_texts,
-            max_chars=max_prompt_chars,
+        requested_max = max(
+            1, int(max_issues if max_issues is not None else (len(issues) or 1))
         )
-        result = await self._structured(
-            messages,
-            InspectorAIResult,
-            inspector_schema_hint(),
-            step="repo_inspect",
-            target=repo.full_name,
-        )
-        assert isinstance(result, InspectorAIResult)
+        available_issues = list(issues[:requested_max])
+        base_limit = len(available_issues)
+        attempts: list[tuple[int, bool]] = [(base_limit, False)]
+        compact_limit = max(1, base_limit // 2) if base_limit else 0
+        if base_limit > 1:
+            # A truncated reply is retried with fewer issues and compact caps.
+            attempts.append((compact_limit, True))
+        elif (base_limit, True) not in attempts:
+            # Even a single-issue reply can shrink its instructions/excerpts.
+            attempts.append((base_limit, True))
+
+        disable_thinking = _should_disable_thinking(self.model)
+        result: InspectorAIResult | None = None
+        last_truncated: LLMOutputTruncatedError | None = None
+        for issue_limit, compact in attempts:
+            subset = available_issues[:issue_limit]
+            messages = build_inspector_messages(
+                repo,
+                languages=languages,
+                stack=stack,
+                signals=signals,
+                ci_status=str(ctx_value("ci_status", "unknown")),
+                ci_workflows=ci_workflows,
+                has_contributing=bool(ctx_value("has_contributing", False)),
+                contributing_path=ctx_value("contributing_path", None),
+                has_tests=bool(ctx_value("has_tests", False)),
+                top_level_tree=top_level_tree,
+                tree=tree,
+                docs_snippets=docs_snippets,
+                manifests=manifests,
+                issues=subset,
+                deterministic_opportunities=opportunities,
+                include_ai_ideas=include_ai_ideas,
+                max_issues=max(1, issue_limit),
+                workflows=workflow_texts,
+                max_chars=max_prompt_chars,
+                compact=compact,
+            )
+            max_tokens = _inspector_max_tokens(messages)
+            try:
+                candidate = await self._structured(
+                    messages,
+                    InspectorAIResult,
+                    inspector_schema_hint(),
+                    step="repo_inspect",
+                    target=repo.full_name,
+                    max_tokens=max_tokens,
+                    disable_thinking=disable_thinking,
+                )
+            except LLMOutputTruncatedError as exc:
+                last_truncated = exc
+                logger.info(
+                    "Inspector output truncated (limit=%s items, compact=%s); %s",
+                    issue_limit,
+                    compact,
+                    "retrying compact" if (issue_limit, compact) != attempts[-1] else "falling back",
+                )
+                continue
+            except Exception:
+                if last_truncated is not None:
+                    # A compact retry that also fails should still report the
+                    # truncation that triggered it (clean deterministic path).
+                    logger.info("Inspector compact retry failed; using truncation fallback")
+                    raise last_truncated
+                raise
+            assert isinstance(candidate, InspectorAIResult)
+            result = candidate
+            break
+        if result is None:
+            assert last_truncated is not None
+            raise last_truncated
         # Canonicalize AI-selected files against the real tree, like game_plan.
         allowed = {path.lower(): path for path in tree}
         for analysis in result.issues:

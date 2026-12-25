@@ -32,6 +32,7 @@ from .llm_client import (
     capture_llm_traces,
     is_context_length_error,
     is_offline_error,
+    is_truncated_output_error,
 )
 from .preferences import issue_identity
 from .prompts import (
@@ -73,6 +74,7 @@ logger = logging.getLogger(__name__)
 
 INSPECTOR_OFFLINE_WARNING = "AI endpoint unreachable; switched to deterministic mode."
 INSPECTOR_CONTEXT_LIMIT_WARNING = "Prompt exceeded the model context window; switched to deterministic mode."
+INSPECTOR_TRUNCATED_WARNING = "AI response was truncated at the token limit; switched to deterministic mode."
 COMMIT_WINDOW_DAYS = 30
 INSPECTOR_TREE_ENTRIES = 240
 MAX_OPPORTUNITIES = 6
@@ -1928,6 +1930,9 @@ async def inspect_repository(
         elif is_context_length_error(ai_error):
             mode_reason = "AI prompt exceeded the model context window; used deterministic analysis."
             warnings.append(INSPECTOR_CONTEXT_LIMIT_WARNING)
+        elif is_truncated_output_error(ai_error):
+            mode_reason = "AI reply hit the output token limit and was truncated; used deterministic analysis."
+            warnings.append(INSPECTOR_TRUNCATED_WARNING)
         else:
             mode_reason = f"AI unavailable; used deterministic analysis ({detail})."
             warnings.append(f"AI inspection failed ({detail}); showed deterministic analysis.")

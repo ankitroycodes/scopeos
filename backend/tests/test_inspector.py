@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,9 +16,10 @@ from backend.github_client import RepoDocs
 from backend.inspector import (
     INSPECTOR_CONTEXT_LIMIT_WARNING,
     INSPECTOR_OFFLINE_WARNING,
+    INSPECTOR_TRUNCATED_WARNING,
     inspect_repository,
 )
-from backend.llm_client import LLMClient, is_context_length_error
+from backend.llm_client import LLMClient, is_context_length_error, is_truncated_output_error
 from backend.main import create_app
 from backend.prompts import (
     INSPECTOR_MAX_PROMPT_CHARS,
@@ -763,3 +766,190 @@ def test_inspector_endpoint_handles_context_length_bad_request(tmp_path):
         assert data["mode_reason"] and "context window" in data["mode_reason"].lower()
         assert data["issues"] and 3 <= len(data["opportunities"]) <= 6
     asyncio.run(storage.aclose())
+
+
+# ---------------------------------------------------------------------------
+# Malformed / truncated inspector JSON resilience
+# ---------------------------------------------------------------------------
+
+
+def _inspector_ai_payload() -> dict:
+    return {
+        "issues": [
+            {
+                "number": 1,
+                "fit_score": 88,
+                "summary": 'Fix the "retry" logic with backoff.',
+                "testability": "high",
+                "testability_reason": "Covered by a retry unit test.",
+                "estimated_effort": "<1h",
+                "red_flags": [],
+                "steps_markdown": "1. Open src/app.py\n2. Add backoff\n3. Run pytest",
+                "files_to_read": ["src/app.py"],
+            }
+        ],
+        "opportunities": [
+            {
+                "title": "Add retry unit test",
+                "category": "tests",
+                "evidence": "tests/test_app.py lacks HTTP 429 retry coverage.",
+                "evidence_path": "src/app.py",
+                "effort": "<1h",
+                "why_mergeable": "Small focused test-only PR.",
+                "proposed_pr_steps": ["Add retry test", "Run pytest"],
+            },
+            {
+                "title": "Add CI workflow",
+                "category": "ci",
+                "evidence": "No workflow exists for pytest in the tree.",
+                "evidence_path": "package.json",
+                "effort": "1-3h",
+                "why_mergeable": "CI-only change with clear value.",
+                "proposed_pr_steps": ["Add workflow", "Open PR"],
+            },
+            {
+                "title": "Document retry behavior",
+                "category": "docs",
+                "evidence": "README does not mention retry behavior.",
+                "evidence_path": "README.md",
+                "effort": "<1h",
+                "why_mergeable": "Tiny docs addition.",
+                "proposed_pr_steps": ["Add note", "Open PR"],
+            },
+        ],
+    }
+
+
+class _QueuedCompletions:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls: list[dict] = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if not self.responses:
+            raise AssertionError("QueuedOpenAI received an unexpected extra call")
+        item = self.responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, tuple):
+            content, finish_reason = item
+        else:
+            content, finish_reason = item, "stop"
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=content),
+                    finish_reason=finish_reason,
+                )
+            ],
+            usage={"prompt_tokens": 1200, "completion_tokens": 400, "total_tokens": 1600},
+        )
+
+
+class QueuedOpenAI:
+    def __init__(self, responses):
+        self.completions = _QueuedCompletions(responses)
+        self.chat = SimpleNamespace(completions=self.completions)
+
+
+@pytest.mark.asyncio
+async def test_inspector_repairs_malformed_json_without_rewriting_payload(tmp_path):
+    payload = _inspector_ai_payload()
+    malformed = json.dumps(payload, separators=(",", ":"))
+    # Simulate two 8B-model JSON mistakes: an unescaped inner quote and a
+    # missing comma between the issues array and the opportunities key.
+    malformed = malformed.replace('\\"retry\\"', '"retry"')
+    malformed = malformed.replace('},"opportunities"', '}"opportunities"')
+    with pytest.raises(json.JSONDecodeError) as parse_error:
+        json.loads(malformed)
+    assert "Expecting ',' delimiter" in parse_error.value.msg
+
+    fake = QueuedOpenAI([(malformed, "stop")])
+    settings = make_settings(tmp_path, llm_model="Qwen/Qwen3-8B-AWQ")
+    client = LLMClient(settings, client=fake)  # type: ignore[arg-type]
+    result = await inspect_repository(
+        "acme/tool",
+        github=build_github(),
+        llm=client,
+        settings=settings,
+        max_issues=3,
+        now=NOW,
+    )
+
+    assert len(fake.completions.calls) == 1
+    call = fake.completions.calls[0]
+    assert 2500 <= call["max_tokens"] <= 3500
+    assert call["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
+    assert result.mode == "ai"
+    issue = next(item for item in result.issues if item.issue.number == 1)
+    assert issue.fit_score == 88
+    assert issue.summary == 'Fix the "retry" logic with backoff.'
+    assert issue.deterministic is False
+    assert result.opportunities[0].title == "Add retry unit test"
+
+
+@pytest.mark.asyncio
+async def test_inspector_truncated_finish_reason_length_retries_compact(tmp_path):
+    truncated = (
+        '{"issues":[{"number":1,"fit_score":80,"summary":"Fix HTTP 429 retry with backoff",'
+        '"testability":"high","testability_reason":"Unit test"'
+    )
+    valid = json.dumps(_inspector_ai_payload())
+    fake = QueuedOpenAI([(truncated, "length"), (valid, "stop")])
+    settings = make_settings(tmp_path, llm_model="Qwen/Qwen3-8B-AWQ")
+    client = LLMClient(settings, client=fake)  # type: ignore[arg-type]
+
+    result = await inspect_repository(
+        "acme/tool",
+        github=build_github(),
+        llm=client,
+        settings=settings,
+        max_issues=3,
+        now=NOW,
+    )
+
+    assert len(fake.completions.calls) == 2
+    first_user = fake.completions.calls[0]["messages"][1]["content"]
+    second_user = fake.completions.calls[1]["messages"][1]["content"]
+    assert "OPEN ISSUES (3)" in first_user
+    assert "OPEN ISSUES (1)" in second_user
+    assert "Return a compact JSON reply" in second_user
+    assert all(2500 <= call["max_tokens"] <= 3500 for call in fake.completions.calls)
+    assert result.mode == "ai"
+    issue = next(item for item in result.issues if item.issue.number == 1)
+    assert issue.fit_score == 88
+    assert issue.summary == 'Fix the "retry" logic with backoff.'
+    assert any(
+        trace.status == "error" and "truncated" in (trace.error or "").lower()
+        for trace in result.trace
+    )
+
+
+@pytest.mark.asyncio
+async def test_inspector_repeated_truncation_falls_back_cleanly(tmp_path):
+    fake = QueuedOpenAI(
+        [
+            ('{"issues":[{"number":1,"fit_score":80', "length"),
+            ('{"issues":[{"number":1', "length"),
+        ]
+    )
+    settings = make_settings(tmp_path, llm_model="Qwen/Qwen3-8B-AWQ")
+    client = LLMClient(settings, client=fake)  # type: ignore[arg-type]
+
+    result = await inspect_repository(
+        "acme/tool",
+        github=build_github(),
+        llm=client,
+        settings=settings,
+        max_issues=3,
+        now=NOW,
+    )
+
+    assert len(fake.completions.calls) == 2
+    assert is_truncated_output_error(Exception("finish_reason=length"))
+    assert result.mode == "deterministic"
+    assert result.mode_reason and "truncated" in result.mode_reason.lower()
+    assert result.warnings == [INSPECTOR_TRUNCATED_WARNING]
+    assert result.issues and all(item.deterministic for item in result.issues)
+    assert 3 <= len(result.opportunities) <= 6
