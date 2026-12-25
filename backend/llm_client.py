@@ -1,0 +1,545 @@
+"""OpenAI-compatible LLM wrapper.
+
+Works unchanged against direct cloud APIs (Groq, Gemini, OpenAI, ...), local
+runtimes (Ollama, llama.cpp, vLLM), or a Cloudflare-tunneled cloud endpoint —
+only ``LLM_BASE_URL`` / ``LLM_API_KEY`` / ``LLM_MODEL`` change.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import inspect
+import logging
+import re
+import time
+from contextlib import contextmanager
+from typing import Any, Awaitable, Callable, Iterator
+
+from openai import AsyncOpenAI
+from pydantic import BaseModel, ValidationError
+
+from .config import Settings
+from .prompts import (
+    build_game_plan_messages,
+    build_query_messages,
+    build_repo_score_messages,
+    build_triage_messages,
+    describe_validation_error,
+    extract_json_object,
+    fallback_query_plan,
+    game_plan_schema_hint,
+    repo_score_schema_hint,
+    triage_schema_hint,
+)
+from .query_utils import normalize_issue_query
+from .schemas import (
+    GamePlan,
+    IssueCandidate,
+    LLMStatus,
+    LLMTrace,
+    Profile,
+    QueryPlan,
+    RepoMeta,
+    RepoScore,
+    RepoSignals,
+    TriageResult,
+)
+
+logger = logging.getLogger(__name__)
+
+TraceListener = Callable[[LLMTrace], Awaitable[None] | None]
+_trace_listener: contextvars.ContextVar[TraceListener | None] = contextvars.ContextVar(
+    "scopeos_llm_trace_listener", default=None
+)
+
+
+@contextmanager
+def capture_llm_traces(listener: TraceListener) -> Iterator[None]:
+    """Route LLM traces from the current async context to ``listener``.
+
+    The current task and tasks it spawns via ``asyncio.gather``/``create_task``
+    inherit the context variable, so the pipeline can emit trace events live
+    without threading callbacks through every micro-agent.
+    """
+    token = _trace_listener.set(listener)
+    try:
+        yield
+    finally:
+        _trace_listener.reset(token)
+
+
+async def _publish_trace(trace: LLMTrace, listener: TraceListener) -> None:
+    try:
+        outcome = listener(trace)
+        if inspect.isawaitable(outcome):
+            await outcome
+    except Exception:  # noqa: BLE001 - observability must never break a scan
+        logger.warning("LLM trace listener failed", exc_info=True)
+
+
+def _extract_usage(resp: Any) -> dict[str, int | None]:
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+
+    def pick(*names: str) -> int | None:
+        for name in names:
+            value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return value
+        return None
+
+    prompt = pick("prompt_tokens", "input_tokens")
+    completion = pick("completion_tokens", "output_tokens")
+    total = pick("total_tokens")
+    if total is None and (prompt is not None or completion is not None):
+        total = (prompt or 0) + (completion or 0)
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+
+_RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+_FORBIDDEN_QUERY_QUALIFIERS = re.compile(r"\b(?:repo|user|org):\S+", re.IGNORECASE)
+_FORBIDDEN_REPO_QUALIFIERS = re.compile(
+    r"\b(?:repo|user|org|stars|pushed|archived|fork|is):\S+", re.IGNORECASE
+)
+
+
+class LLMError(RuntimeError):
+    """Raised when the model endpoint cannot be reached or keeps failing."""
+
+
+class LLMValidationError(LLMError):
+    """Raised when the model's structured output is still invalid after a repair retry."""
+
+
+def _status_code(exc: Exception) -> int | None:
+    code = getattr(exc, "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def _is_retryable(exc: Exception) -> bool:
+    code = _status_code(exc)
+    if code is not None:
+        return code in _RETRYABLE_STATUS
+    name = type(exc).__name__
+    return name in {"APIConnectionError", "APITimeoutError", "RateLimitError", "InternalServerError", "TimeoutError", "ConnectionError"}
+
+
+def _is_json_mode_rejected(exc: Exception) -> bool:
+    code = _status_code(exc)
+    if code not in (400, 404, 415, 422):
+        return False
+    message = str(exc).lower()
+    if "response_format" in message or "json_object" in message or "json mode" in message:
+        return True
+    return "json" in message and any(word in message for word in ("unsupported", "not supported", "invalid", "unknown"))
+
+
+def _retry_delay(exc: Exception, attempt: int) -> float:
+    retry_after = getattr(exc, "retry_after", None)
+    if isinstance(retry_after, (int, float)) and retry_after > 0:
+        return min(float(retry_after), 20.0)
+    return min(1.0 * (2**attempt), 8.0)
+
+
+class LLMClient:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        client: AsyncOpenAI | None = None,
+        on_trace: TraceListener | None = None,
+    ):
+        self.settings = settings
+        self.base_url = settings.llm_base_url.rstrip("/")
+        self.model = settings.llm_model
+        self.max_attempts = max(1, settings.retry_max_attempts)
+        self._json_mode = settings.llm_json_mode
+        self._semaphore = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
+        # Number of chat-completion HTTP attempts made (used for scan stats).
+        self.calls = 0
+        # Recent raw I/O traces (also forwarded to listeners / emitted live).
+        self.traces: list[LLMTrace] = []
+        self.on_trace = on_trace
+        if client is not None:
+            self._client = client
+        else:
+            kwargs: dict[str, Any] = {
+                "api_key": settings.llm_api_key or "unused",
+                "base_url": self.base_url,
+                "timeout": settings.llm_timeout_seconds,
+                "max_retries": 0,
+            }
+            if settings.llm_api_version:
+                # Azure OpenAI style endpoints: /openai/deployments/<model>?api-version=...
+                kwargs["default_query"] = {"api-version": settings.llm_api_version}
+            self._client = AsyncOpenAI(**kwargs)
+
+    async def aclose(self) -> None:
+        try:
+            await self._client.close()
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    # ------------------------------------------------------------------
+    # Transport
+    # ------------------------------------------------------------------
+
+    async def _complete_with_meta(
+        self, messages: list[dict[str, Any]], *, use_json: bool
+    ) -> tuple[str, str, dict[str, int | None]]:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.settings.llm_temperature,
+        }
+        if use_json:
+            kwargs["response_format"] = {"type": "json_object"}
+        resp = await self._client.chat.completions.create(**kwargs)
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+            raise LLMError("Model returned no choices")
+        content = choices[0].message.content
+        if isinstance(content, list):  # some gateways return content parts
+            content = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
+        raw_text = content or ""
+        return raw_text.strip(), raw_text, _extract_usage(resp)
+
+    async def _complete(self, messages: list[dict[str, str]], *, use_json: bool) -> str:
+        content, _raw, _usage = await self._complete_with_meta(messages, use_json=use_json)
+        return content
+
+    async def _record_trace(
+        self,
+        *,
+        step: str,
+        target: str | None,
+        messages: list[dict[str, Any]],
+        raw_response: str,
+        latency_ms: int,
+        usage: dict[str, int | None],
+        status: str,
+        error: str | None,
+    ) -> None:
+        trace = LLMTrace(
+            step=step,
+            target=target,
+            model=self.model,
+            messages=[
+                {"role": str(message.get("role", "")), "content": str(message.get("content", ""))}
+                for message in messages
+            ],
+            raw_response=raw_response,
+            latency_ms=max(0, int(latency_ms)),
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+            total_tokens=usage.get("total_tokens"),
+            status="ok" if status == "ok" else "error",
+            error=error,
+        )
+        self.traces.append(trace)
+        if len(self.traces) > 500:
+            del self.traces[:-500]
+        tokens_text = (
+            f"{trace.prompt_tokens}+{trace.completion_tokens}={trace.total_tokens}"
+            if trace.total_tokens is not None
+            else "n/a"
+        )
+        line = (
+            f"[LLM] step={step} latency={trace.latency_ms}ms tokens={tokens_text} "
+            f"target={target or '-'} model={self.model} status={trace.status}"
+        )
+        if error:
+            line += f" error={error[:240]}"
+        print(line, flush=True)
+        logger.info(line)
+        listeners: list[TraceListener] = []
+        for listener in (_trace_listener.get(), self.on_trace):
+            if listener is not None and listener not in listeners:
+                listeners.append(listener)
+        for listener in listeners:
+            await _publish_trace(trace, listener)
+
+    async def _chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        step: str = "llm",
+        target: str | None = None,
+    ) -> str:
+        use_json = self._json_mode
+        json_fallback_used = False
+        attempt = 0
+        last_exc: Exception | None = None
+        async with self._semaphore:
+            while attempt < self.max_attempts:
+                self.calls += 1
+                request_messages = [
+                    {"role": str(message.get("role", "")), "content": str(message.get("content", ""))}
+                    for message in messages
+                ]
+                started = time.perf_counter()
+                try:
+                    content, raw_text, usage = await self._complete_with_meta(messages, use_json=use_json)
+                except Exception as exc:  # noqa: BLE001 - classified below
+                    latency_ms = int((time.perf_counter() - started) * 1000)
+                    error_text = f"{type(exc).__name__}: {str(exc)[:400]}"
+                    await self._record_trace(
+                        step=step,
+                        target=target,
+                        messages=request_messages,
+                        raw_response="",
+                        latency_ms=latency_ms,
+                        usage={},
+                        status="error",
+                        error=error_text,
+                    )
+                    if use_json and not json_fallback_used and _is_json_mode_rejected(exc):
+                        # Provider does not support response_format=json_object: retry without it.
+                        logger.info("LLM endpoint rejected JSON mode; falling back to prompt-enforced JSON")
+                        use_json = False
+                        json_fallback_used = True
+                        continue
+                    last_exc = exc
+                    attempt += 1
+                    if attempt < self.max_attempts and _is_retryable(exc):
+                        await asyncio.sleep(_retry_delay(exc, attempt - 1))
+                        continue
+                    break
+                latency_ms = int((time.perf_counter() - started) * 1000)
+                await self._record_trace(
+                    step=step,
+                    target=target,
+                    messages=request_messages,
+                    raw_response=raw_text,
+                    latency_ms=latency_ms,
+                    usage=usage,
+                    status="ok",
+                    error=None,
+                )
+                return content
+        raise LLMError(f"LLM request failed: {last_exc}") from last_exc
+
+    async def _structured(
+        self,
+        messages: list[dict[str, str]],
+        model_cls: type[BaseModel],
+        schema_hint: str,
+        *,
+        step: str = "llm",
+        target: str | None = None,
+    ) -> BaseModel:
+        convo = list(messages)
+        last_error: Exception | None = None
+        for attempt in range(2):  # initial call + one repair retry
+            content = await self._chat(convo, step=step, target=target)
+            try:
+                data = extract_json_object(content)
+                return model_cls.model_validate(data)
+            except (ValueError, ValidationError) as exc:
+                last_error = exc
+                logger.info("Structured output invalid (attempt %s): %s", attempt + 1, exc)
+                if attempt == 0:
+                    convo = list(messages) + [
+                        {"role": "assistant", "content": content[:4000]},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Your previous reply was invalid: {describe_validation_error(exc)}\n"
+                                f"Reply again with ONLY one valid JSON object using exactly these keys: {schema_hint}. "
+                                "No markdown fences, no commentary."
+                            ),
+                        },
+                    ]
+        raise LLMValidationError(f"LLM output failed validation after repair retry: {last_error}")
+
+    # ------------------------------------------------------------------
+    # Micro-agents
+    # ------------------------------------------------------------------
+
+    def _sanitize_queries(self, queries: list[str], max_queries: int) -> list[str]:
+        cleaned: list[str] = []
+        for query in queries:
+            q = _FORBIDDEN_QUERY_QUALIFIERS.sub("", str(query))
+            # GitHub issue search requires quoted multi-word labels and uses
+            # updated: (not pushed:, which is repository-search only).
+            q = normalize_issue_query(q)
+            if not q:
+                continue
+            lowered = q.lower()
+            if "is:issue" not in lowered:
+                q = "is:issue " + q
+            if "is:open" not in q.lower():
+                q = "is:open " + q
+            if q not in cleaned:
+                cleaned.append(q)
+        return cleaned[:max_queries]
+
+    def _sanitize_repo_queries(self, queries: list[str], max_queries: int) -> list[str]:
+        """Clean repository-search queries.
+
+        Star, freshness, archived/fork, repo/org and issue-only qualifiers are
+        stripped; the pipeline injects the enforced star and activity qualifiers
+        from the active request settings.
+        """
+        cleaned: list[str] = []
+        for query in queries:
+            q = _FORBIDDEN_REPO_QUALIFIERS.sub("", str(query))
+            q = " ".join(q.split())
+            if not q or q.lower() in {item.lower() for item in cleaned}:
+                continue
+            cleaned.append(q)
+        return cleaned[:max_queries]
+
+    async def generate_queries(self, profile: Profile) -> QueryPlan:
+        max_queries = self.settings.max_queries
+        max_repo_queries = self.settings.max_repo_queries
+        fallback = fallback_query_plan(
+            profile, max_queries=max_queries, max_repo_queries=max_repo_queries
+        )
+        try:
+            plan = await self._structured(
+                build_query_messages(profile),
+                QueryPlan,
+                "repo_queries (list of strings), github_queries (list of strings), web_queries (list of strings)",
+                step="query_gen",
+                target=None,
+            )
+            assert isinstance(plan, QueryPlan)
+        except LLMError:
+            raise
+        repo_queries = self._sanitize_repo_queries(plan.repo_queries, max_repo_queries)
+        github_queries = self._sanitize_queries(plan.github_queries, max_queries)
+        web_queries = plan.web_queries[:3]
+        if not repo_queries:
+            # Repo-first discovery: if the model omitted repo queries, use the
+            # deterministic stack-matched templates rather than skipping it.
+            repo_queries = list(fallback.repo_queries[:max_repo_queries])
+        elif len(repo_queries) < min(2, max_repo_queries):
+            merged = repo_queries + [q for q in fallback.repo_queries if q not in repo_queries]
+            repo_queries = merged[:max_repo_queries]
+        if len(github_queries) < 2:
+            # Model produced too few usable queries: top up deterministically.
+            merged = github_queries + [q for q in fallback.github_queries if q not in github_queries]
+            github_queries = merged[:max_queries]
+        if not web_queries:
+            web_queries = fallback.web_queries
+        return QueryPlan(repo_queries=repo_queries, github_queries=github_queries, web_queries=web_queries)
+
+    async def score_repo(
+        self,
+        profile: Profile,
+        repo: RepoMeta,
+        signals: RepoSignals,
+        starter_issues: list[IssueCandidate],
+        *,
+        readme_excerpt: str = "",
+        contributing_excerpt: str = "",
+    ) -> RepoScore:
+        messages = build_repo_score_messages(
+            profile,
+            repo,
+            signals,
+            starter_issues,
+            readme_excerpt=readme_excerpt,
+            contributing_excerpt=contributing_excerpt,
+        )
+        result = await self._structured(
+            messages, RepoScore, repo_score_schema_hint(), step="repo_scoring", target=repo.full_name
+        )
+        assert isinstance(result, RepoScore)
+        return result
+
+    async def triage(self, profile: Profile, issue: IssueCandidate, repo: RepoMeta) -> TriageResult:
+        result = await self._structured(
+            build_triage_messages(profile, issue, repo),
+            TriageResult,
+            triage_schema_hint(),
+            step="issue_scoring",
+            target=f"{repo.full_name}#{issue.number}",
+        )
+        assert isinstance(result, TriageResult)
+        return result
+
+    async def game_plan(
+        self,
+        profile: Profile,
+        issue: IssueCandidate,
+        repo: RepoMeta,
+        tree: list[str],
+        contributing_path: str | None,
+        docs_snippets: dict[str, str],
+    ) -> GamePlan:
+        messages = build_game_plan_messages(profile, issue, repo, tree, contributing_path, docs_snippets)
+        result = await self._structured(
+            messages,
+            GamePlan,
+            game_plan_schema_hint(),
+            step="game_plan",
+            target=f"{repo.full_name}#{issue.number}",
+        )
+        assert isinstance(result, GamePlan)
+        allowed = {path.lower(): path for path in tree}
+        files: list[str] = []
+        for path in result.files_to_read:
+            canonical = allowed.get(str(path).strip().lstrip("./").lower())
+            if canonical and canonical not in files:
+                files.append(canonical)
+        return GamePlan(steps_markdown=result.steps_markdown.strip(), files_to_read=files[:6])
+
+    # ------------------------------------------------------------------
+    # Connectivity / preflight
+    # ------------------------------------------------------------------
+
+    async def status(self, *, probe_json: bool = False, light: bool = False) -> LLMStatus:
+        """Check reachability. ``light`` only lists models (no tokens spent), used for polling."""
+        start = time.perf_counter()
+        reachable = False
+        error: str | None = None
+        latency_ms: int | None = None
+        try:
+            await asyncio.wait_for(self._client.models.list(), timeout=15.0)
+            reachable = True
+            latency_ms = int((time.perf_counter() - start) * 1000)
+        except Exception as exc:  # noqa: BLE001
+            error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        if not reachable and not light:
+            # Some OpenAI-compatible gateways do not expose /models; try a tiny completion.
+            start = time.perf_counter()
+            try:
+                await asyncio.wait_for(
+                    self._complete([{"role": "user", "content": "ping"}], use_json=False),
+                    timeout=min(30.0, self.settings.llm_timeout_seconds),
+                )
+                reachable = True
+                error = None
+                latency_ms = int((time.perf_counter() - start) * 1000)
+            except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {str(exc)[:200]}"
+
+        json_ok: bool | None = None
+        if probe_json and reachable:
+            try:
+                content = await asyncio.wait_for(
+                    self._complete(
+                        [
+                            {"role": "system", "content": "You reply with JSON only."},
+                            {"role": "user", "content": 'Return exactly {"ok": true}'},
+                        ],
+                        use_json=True,
+                    ),
+                    timeout=min(60.0, self.settings.llm_timeout_seconds),
+                )
+                extract_json_object(content)
+                json_ok = True
+            except Exception:  # noqa: BLE001
+                json_ok = False
+
+        return LLMStatus(
+            reachable=reachable,
+            base_url=self.base_url,
+            model=self.model,
+            latency_ms=latency_ms,
+            json_mode=json_ok,
+            error=error,
+        )

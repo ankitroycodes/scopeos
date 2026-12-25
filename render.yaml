@@ -1,0 +1,39 @@
+# Render Blueprint — deploys the ScopeOS FastAPI backend as a Docker web service.
+# In the Render dashboard: New → Blueprint → connect this repo.
+# Fill in the secret env vars marked `sync: false` after the first deploy.
+services:
+  - type: web
+    name: scopeos-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: llama-3.3-70b-versatile
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      # Comma-separated list of allowed frontend origins, e.g.
+      # https://scopeos.vercel.app,http://localhost:5173
+      - key: CORS_ORIGINS
+        sync: false
+      - key: LLM_TIMEOUT_SECONDS
+        value: "120"
+      - key: LLM_MAX_CONCURRENCY
+        value: "4"
+      - key: MAX_REPOS_PER_SCAN
+        value: "15"
+      - key: MAX_ISSUES_PER_SCAN
+        value: "40"
